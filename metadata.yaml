@@ -28,3 +28,7 @@ contributors:
   - name: piexian
     contact:
       homepage: https://github.com/piexian
+views:
+  - name: mcode_dashboard
+    target: plugin_page
+    title: MCode 工作台
