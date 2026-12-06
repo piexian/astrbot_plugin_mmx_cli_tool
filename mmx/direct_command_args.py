@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from types import EllipsisType
 
 from .utils import split_command_tokens
 from .apis.transcription import DEFAULT_TRANSCRIPTION_MODEL, TranscriptionOptions
@@ -26,6 +27,9 @@ class ImageCommandArgs:
     prompt_optimizer: bool = True
     aigc_watermark: bool = False
     subject_ref: str | None = None
+    reference_images: list[str] | EllipsisType = ...
+    size: str | None = None
+    area: str | None = None
     response_format: str = "url"
 
 
@@ -75,6 +79,7 @@ class VideoCommandArgs:
     reference_images: tuple[str, ...] = ()
     reference_videos: tuple[str, ...] = ()
     reference_audios: tuple[str, ...] = ()
+    resolution: str | None = None
 
 
 @dataclass(frozen=True)
@@ -106,10 +111,14 @@ def parse_image_command(raw: str) -> ImageCommandArgs:
             "--height": "height",
             "--subject-ref": "subject_ref",
             "--subjectRef": "subject_ref",
+            "--reference-image": "reference_images",
+            "--size": "size",
+            "--area": "area",
             "--response-format": "response_format",
             "--responseFormat": "response_format",
         },
         optional_value_flags={"--subject-ref", "--subjectRef"},
+        array_value_flags={"--reference-image"},
         unsupported={
             "--out": "AstrBot 会自动保存并发送图片，不支持 --out 指定服务器路径。",
             "--out-dir": "AstrBot 会自动保存并发送图片，不支持 --out-dir。",
@@ -122,21 +131,9 @@ def parse_image_command(raw: str) -> ImageCommandArgs:
         raise DirectCommandError(_image_usage())
     values["prompt"] = prompt
     _coerce_ints(values, ("n", "seed", "width", "height"))
-    args = ImageCommandArgs(**values)
-    if args.n < 1 or args.n > 9:
-        raise DirectCommandError("--n 必须在 1 到 9 之间")
-    if (args.width is None) != (args.height is None):
-        raise DirectCommandError("--width 和 --height 必须同时提供")
-    for name, value in {"width": args.width, "height": args.height}.items():
-        if value is None:
-            continue
-        if value < 512 or value > 2048 or value % 8 != 0:
-            raise DirectCommandError(f"--{name} 必须在 512-2048 之间且为 8 的倍数")
-    if args.response_format not in {"url", "base64"}:
-        raise DirectCommandError("--response-format 只支持 url 或 base64")
-    if args.resolution is not None and args.resolution not in {"1K", "2K", "4K"}:
-        raise DirectCommandError("--resolution 只支持 1K、2K 或 4K（MiniMax Code 登录生图）")
-    return args
+    if "subject_ref" in values and "reference_images" in values:
+        raise DirectCommandError("--subject-ref 和 --reference-image 不能同时使用")
+    return ImageCommandArgs(**values)
 
 
 def parse_speech_command(raw: str) -> SpeechCommandArgs:
@@ -315,6 +312,7 @@ def parse_video_command(raw: str) -> VideoCommandArgs:
             "--pollInterval": "poll_interval",
             "--duration": "duration",
             "--ratio": "ratio",
+            "--resolution": "resolution",
         },
         optional_value_flags={
             "--first-frame",
@@ -335,8 +333,6 @@ def parse_video_command(raw: str) -> VideoCommandArgs:
     values["prompt"] = prompt
     _coerce_ints(values, ("poll_interval", "duration"))
     args = VideoCommandArgs(**values)
-    if args.last_frame and not args.first_frame:
-        raise DirectCommandError("--last-frame 需要同时提供 --first-frame")
     if args.subject_image and (args.first_frame or args.last_frame):
         raise DirectCommandError(
             "--subject-image 不能与 --first-frame/--last-frame 同时使用"
@@ -455,8 +451,8 @@ def _coerce_numbers(values: dict[str, object], names: tuple[str, ...]) -> None:
 
 def _image_usage() -> str:
     return (
-        "用法: /mmx image <描述> [--aspect-ratio 16:9] [--resolution 2K] [--seed 42] "
-        "[--width 1024 --height 1024] [--aigc-watermark]"
+        "用法: /mmx image <描述> [--model <模型>] [--resolution 2K] "
+        "[--subject-ref [图片] 或可重复的 --reference-image <图片>]"
     )
 
 
@@ -470,7 +466,7 @@ def _speech_usage() -> str:
 def _video_usage() -> str:
     return (
         "用法: /mmx video <描述> [--first-frame <图片>] [--last-frame <图片>] "
-        "[--subject-image <图片>] [--no-wait]"
+        "[--subject-image <图片>] [--model <模型>] [--duration <秒>] [--resolution <分辨率>] [--no-wait]"
     )
 
 

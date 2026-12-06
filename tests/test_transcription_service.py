@@ -76,10 +76,10 @@ class TranscriptionServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_verbose_and_long_text_saved_without_truncation(self):
         self.api.transcribe.return_value = {"text": "你好" * 2000, "duration": 100}
         result = await self.service.run("audio.mp3", TranscriptionOptions())
-        self.assertEqual(self.api.transcribe.return_value, json.loads(Path(result["file_path"]).read_text()))
+        self.assertEqual(self.api.transcribe.return_value, json.loads(Path(result["file_path"]).read_text(encoding="utf-8")))
         self.api.transcribe.return_value = {"text": "hi", "duration": 1, "segments": [], "n_speakers": 0}
         result = await self.service.run("audio.mp3", TranscriptionOptions(response_format="verbose_json"))
-        self.assertIn("segments", json.loads(Path(result["file_path"]).read_text()))
+        self.assertIn("segments", json.loads(Path(result["file_path"]).read_text(encoding="utf-8")))
 
     async def test_save_failure_retains_paid_result(self):
         self.api.transcribe.return_value = "subtitle"

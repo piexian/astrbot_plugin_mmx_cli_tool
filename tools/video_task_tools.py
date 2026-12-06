@@ -23,24 +23,23 @@ from .schema import object_parameters, string_param
 class QueryVideoTaskTool(FunctionTool):
     """LLM 工具：查询 MiniMax 视频生成任务状态。"""
 
-    def __init__(self, api: VideoAPI, default_model: str = ""):
+    def __init__(self, api: VideoAPI):
         super().__init__(
             name="mmx_video_task_get",
-            description="Query the status of a video generation task. Returns status, progress, and file_id when completed.",
+            description="Query a video task. Completed H3 tasks return video_url; V1 tasks return file_id.",
             parameters=object_parameters(
                 {
                     "taskId": string_param(
                         "Video generation task ID (returned by mmx_generate_video)"
                     ),
                     "model": string_param(
-                        "Model used for generation. Set to MiniMax-H3 for V2 task queries."
+                        "Use the same model as generation; omit to use the configured default_video_model."
                     ),
                 },
                 required=["taskId"],
             ),
         )
         self._api = api
-        self._default_model = default_model
 
     async def call(
         self, context: ContextWrapper[AstrAgentContext], **kwargs
@@ -60,9 +59,7 @@ class QueryVideoTaskTool(FunctionTool):
             )
 
         try:
-            result = await self._api.get_task(
-                task_id, model=kwargs.get("model") or self._default_model or None
-            )
+            result = await self._api.get_task(task_id, model=kwargs.get("model"))
         except Exception as e:
             logger.error(f"[mmx] 视频任务查询失败: {e}")
             return tool_result(
@@ -76,8 +73,7 @@ class QueryVideoTaskTool(FunctionTool):
         status_lower = status.lower()
         # V1: file_id + Success/Failed/Processing；V2: content.url + succeeded/failed/cancelled/expired
         file_id = result.get("file_id", "")
-        content = result.get("content")
-        video_url = content.get("url", "") if isinstance(content, dict) else ""
+        video_url = result.get("video_url", "")
         resp: dict = {"ok": True, "task_id": task_id, "status": status}
         if file_id or video_url:
             if file_id:
@@ -89,7 +85,7 @@ class QueryVideoTaskTool(FunctionTool):
                 if video_url and not file_id
                 else "视频已完成，使用 mmx_video_download 工具下载"
             )
-        elif status_lower in ("processing", "queued", "pending"):
+        elif status_lower in ("processing", "queued", "running", "pending"):
             resp["hint"] = "视频仍在生成中，请稍后再次查询"
         elif status_lower in ("failed", "cancelled", "expired"):
             resp["ok"] = False
@@ -112,7 +108,7 @@ class DownloadVideoTool(FunctionTool):
                         "File ID of the completed V1 video (from mmx_video_task_get result)"
                     ),
                     "videoUrl": string_param(
-                        "Direct video URL of the completed V2 (MiniMax-H3) video (from mmx_video_task_get result)"
+                        "Direct URL of the completed H3 video (from mmx_video_task_get result)"
                     ),
                     "out": string_param(
                         "Output file path under the plugin data directory (optional; saves to the AstrBot temp directory if omitted)"

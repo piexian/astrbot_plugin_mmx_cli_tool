@@ -6,12 +6,12 @@
   },
   "commands": {
     "image": {
-      "description": "生成图片 - 使用 MiniMax AI 根据文本描述生成图片",
-      "usage": "/mmx image <描述>"
+      "description": "根据描述生成图片，或用 H3 图片模型编辑参考图",
+      "usage": "/mmx image <描述> [--model <模型>] [--reference-image <图片>]"
     },
     "video": {
-      "description": "生成视频 - 使用 MiniMax AI 根据文本描述生成视频",
-      "usage": "/mmx video <描述>"
+      "description": "生成视频；H3 系列的分辨率和时长取决于模型和地区",
+      "usage": "/mmx video <描述> [--model <模型>] [--resolution <分辨率>] [--duration <秒数>]"
     },
     "speech": {
       "description": "语音合成或转写音频",

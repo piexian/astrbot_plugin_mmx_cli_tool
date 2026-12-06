@@ -163,7 +163,7 @@ def sanitize_headers(headers: Mapping[str, Any] | None) -> dict[str, str]:
     return result
 
 
-def _redact_json_value(value: Any, *, depth: int = 0) -> Any:
+def _redact_json_value(value: Any, *, depth: int = 0, hide_image_media: bool = False) -> Any:
     if depth > 6:
         return "…"
     if isinstance(value, dict):
@@ -171,6 +171,9 @@ def _redact_json_value(value: Any, *, depth: int = 0) -> Any:
         for key, item in value.items():
             key_str = str(key)
             lowered = key_str.lower()
+            if hide_image_media and lowered in {"image_url", "url", "b64_json"}:
+                sanitized[key_str] = "[MEDIA_OMITTED]"
+                continue
             if lowered in _SENSITIVE_KEYS or any(
                 frag in lowered for frag in ("secret", "password", "token")
             ):
@@ -179,10 +182,15 @@ def _redact_json_value(value: Any, *, depth: int = 0) -> Any:
                 else:
                     sanitized[key_str] = "[REDACTED]"
             else:
-                sanitized[key_str] = _redact_json_value(item, depth=depth + 1)
+                sanitized[key_str] = _redact_json_value(
+                    item, depth=depth + 1, hide_image_media=hide_image_media
+                )
         return sanitized
     if isinstance(value, list):
-        items = [_redact_json_value(item, depth=depth + 1) for item in value[:40]]
+        items = [
+            _redact_json_value(item, depth=depth + 1, hide_image_media=hide_image_media)
+            for item in value[:40]
+        ]
         if len(value) > 40:
             items.append(f"… (+{len(value) - 40} items)")
         return items
@@ -195,7 +203,11 @@ def _redact_json_value(value: Any, *, depth: int = 0) -> Any:
 
 
 def sanitize_body(
-    payload: Any, *, content_type: str = "", max_chars: int = 1500
+    payload: Any,
+    *,
+    content_type: str = "",
+    max_chars: int = 1500,
+    hide_image_media: bool = False,
 ) -> str:
     """对请求/响应体做二进制跳过、敏感字段脱敏和长度截断。"""
     if payload is None:
@@ -215,7 +227,7 @@ def sanitize_body(
         payload = text
 
     if isinstance(payload, (dict, list)):
-        redacted = _redact_json_value(payload)
+        redacted = _redact_json_value(payload, hide_image_media=hide_image_media)
         rendered = json.dumps(redacted, ensure_ascii=False, indent=2)
     elif isinstance(payload, str):
         stripped = payload.strip()
@@ -225,11 +237,17 @@ def sanitize_body(
             try:
                 parsed = json.loads(stripped)
                 rendered = json.dumps(
-                    _redact_json_value(parsed), ensure_ascii=False, indent=2
+                    _redact_json_value(parsed, hide_image_media=hide_image_media),
+                    ensure_ascii=False,
+                    indent=2,
                 )
             except ValueError:
+                if hide_image_media:
+                    return "[非 JSON 图片响应已省略]"
                 rendered = _DATA_URI_RE.sub(r"\1[BASE64_OMITTED]", stripped)
         else:
+            if hide_image_media:
+                return "[非 JSON 图片响应已省略]"
             rendered = _DATA_URI_RE.sub(r"\1[BASE64_OMITTED]", stripped)
     else:
         rendered = str(payload)
@@ -570,10 +588,14 @@ class RuntimeLogHub:
             if response_headers:
                 http_meta["response_headers"] = sanitize_headers(response_headers)
         if cfg.http_include_body:
+            hide_image_media = parts.path.rstrip("/").endswith(
+                ("/v1/images/generations", "/v1/images/edits")
+            )
             req_preview = sanitize_body(
                 request_body,
                 content_type=request_content_type,
                 max_chars=cfg.http_body_max_chars,
+                hide_image_media=hide_image_media,
             )
             if req_preview:
                 http_meta["request_body"] = req_preview
@@ -584,6 +606,7 @@ class RuntimeLogHub:
                     response_body,
                     content_type=response_content_type,
                     max_chars=cfg.http_body_max_chars,
+                    hide_image_media=hide_image_media,
                 )
                 if res_preview:
                     http_meta["response_body"] = res_preview

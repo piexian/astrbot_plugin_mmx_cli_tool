@@ -78,15 +78,16 @@
 | `mmx/direct_command_args.py` | `/mmx` 指令参数解析器与参数 dataclass |
 | `mmx/files.py` | `FileAPI`：开放平台文件上传、列表、删除、检索 |
 | `mmx/transcription.py` | `TranscriptionService`：转写的输入边界、附件下载、结果保存策略 |
-| `mmx/video_business.py` | 视频模式校验与 `VideoInputError`（带 `hint`、`example` 的结构化载荷） |
+| `mmx/video_business.py` | H3 视频分区能力表、时长/分辨率/比例校验与视频模式约束 |
 | `mmx/attachment_input.py` | 从消息链解析音频附件（含 OneBot 回退） |
 | `mmx/vision_input.py` | 从消息链和引用消息提取图片并落到本地 |
 | `mmx/quota_usage.py` | 额度响应的解析、合并与展示 |
 | `mmx/sse.py` | `parse_sse`：SSE 解析器（转写流式使用） |
 | `mmx/utils.py` | 目录白名单路径解析、图片转 Data URI、命令分词、AstrBot 临时目录 |
 | `mmx/voice_gender.py` | 按音色 ID 与名称推断性别 |
-| `mmx/apis/image.py` | `ImageAPI`：图片生成与保存 |
-| `mmx/apis/video.py` | `VideoAPI`：V1 与 V2（`MiniMax-H3`）视频生成、查询、轮询、下载 |
+| `mmx/apis/image.py` | `ImageAPI`：选择图片路由、提交请求、归一化响应和保存图片 |
+| `mmx/image_inputs.py` | H3 输出尺寸、参考图解析和编辑请求的 JSON 大小校验 |
+| `mmx/apis/video.py` | `VideoAPI` 统一选择默认模型，按调用时的开放平台区域分派 V1/V2 生成和查询；H3 从 `content.url` 下载 |
 | `mmx/apis/speech.py` | `SpeechAPI`：语音合成、保存、音色列表 |
 | `mmx/apis/transcription.py` | `SpeechToTextAPI`、`TranscriptionOptions`：语音转文字（含 SSE 流收集） |
 | `mmx/apis/search.py` | `SearchAPI`：联网搜索 |
@@ -180,6 +181,7 @@ OAuth 登录（`mmx/oauth.py::OAuthClient`）：
 ```
 
 - Key 取值顺序（`MiniMaxClient.request`）：`api_key_override`（Matrix、账号接口、逐 Key 查额度用）> `key_getter(model)`（Key 池）> 固定 `api_key`。图片、视频、语音与转写请求会把模型名传给池（`search`、`vision` 请求不带模型名），供按模型额度选择。
+- `MiniMaxClient.open_platform_region` 按当前主机判断视频区域：`api.minimax.cn` 和 `api.minimaxi.com` 是国内区，`api.minimax.io` 是国际区。自定义代理使用配置的 `region`。
 - 固定 Key 为 `None` 才抛 `RuntimeError`；`Main` 未配置 Key 时传的是空串，请求会带着空 Bearer 发出并得到 401。
 - 超时默认取配置项 `timeout`（默认 300 秒），调用方可用 `timeout=` 覆盖；Matrix、账号接口都显式指定。
 - 业务错误可能出现在 HTTP 200 的 `base_resp.status_code` 或顶层 `error` 里，只有 `request_json` 与 `decode_json_response` 会检查；直接用 `request()` 的调用（视频下载、字幕转写）和账号接口（自己解析信封）不走这项检查。
@@ -195,7 +197,7 @@ OAuth 登录（`mmx/oauth.py::OAuthClient`）：
 接线（第 4 节之外的实际代码路径）：
 
 - `Main.initialize` 在多 Key 时启动 `_key_quota_loop`，`terminate` 取消；循环每 `QUOTA_CACHE_TTL`（300 秒）调用 `KeyPool.refresh_if_stale(self._quota.info, force=True)` 刷新全部 Key 的额度，刷新失败按 Key 返回说明并由循环记 debug 日志。
-- 请求带 `model` 时用 `resolve_quota_model` 把请求模型映射到额度接口的模型名：先找同名，再按 image/video/speech/text 关键字归类，对不上按"额度未知"处理（不做猜测）。
+- `resolve_quota_model` 先按名称匹配套餐额度，再用同一规则给请求和候选项归类（image/video/speech/text）；H3 视频按 `mmx/video_business.py` 的型号表识别，不与图片额度互配，匹配不到就按“额度未知”处理。
 - 非 2xx 响应由 `MiniMaxClient.request` 把 `(key_index, model, error)` 交给 `Main._on_pool_error`：`QUOTA` 把该模型剩余记为 0，`AUTH` 停用该 Key。回写本身失败时把异常挂到原始 `MiniMaxError` 的 note 上，不覆盖它。
 - HTTP 200 内的业务额度错误（`base_resp.status_code`）不回写，最多滞后一个刷新周期。
 
@@ -203,6 +205,8 @@ OAuth 登录（`mmx/oauth.py::OAuthClient`）：
 
 - `mmx_check_quota` 拿到的是配置里的 Key 列表；列表为空时传 `None`，`QuotaAPI.info` 回落到客户端当前的 Key（登录获取的 Key）。
 - 依次尝试 `quota_endpoints`（`/v1/token_plan/remains`、旧 openplatform 路径、旧 www 子域），遇到网络错误或 404/405 才换下一个；`sk-api-` 开头的 Key 改走 `/account/query_balance`，结果带 `kind: account_balance`。
+- 两个窗口分别以各自的 `status=3` 表示不限量；若两边的总数都为 0 且状态都为 3，则模型不在套餐内。旧周窗口若总数为 0、用量和余量均为 0 或缺失、剩余比例为 100% 且带周时间字段，也按不限量显示。
+- KeyPool 只在有限窗口的剩余次数或有效剩余比例为 0 时判定耗尽；缺少比例和状态的 `0/0` 是未知，不会覆盖另一个窗口。工作台的五小时额度优先显示 `general`，没有该行时沿用非视频窗口汇总。
 
 ### 错误分类
 
@@ -238,7 +242,7 @@ LLM 工具的 JSON 形态：
 - 成功：`{"ok": true, ...}`。
 - 参数缺失或互斥：`{"ok": false, "error", "hint", "example"}`；视频、语音合成缺 `text`、看图缺图片这几类还带 `docs`（MiniMax 官方文档链接）；视频模式冲突直接返回 `VideoInputError.payload`。
 - 调用失败：`{"ok": false, "error": "<动作>失败: <异常文本>"}`，没有 `hint`；转写工具的失败结果另带 `category` 与 `retryable`。非管理员调用文件工具：`error` 为"权限不足"，带 `hint`。
-- 工具并不保证永不抛异常：图片、视频工具里解析本地路径的步骤在 `try` 之外，越界路径会以 `ValueError` 抛给 AstrBot。
+- 工具并不保证永不抛异常：图片工具里解析本地路径的步骤在 `try` 之外，越界路径会以 `ValueError` 抛给 AstrBot。
 
 ### 旁路的刷新与重试
 
@@ -320,7 +324,7 @@ LLM 工具的 JSON 形态：
 
 1. 先有封装层方法（`mmx/apis/` 或 `MatrixAPI`）；工具参数只用 `schema.py` 的辅助函数，不写 `default`、`oneOf` 等被拒绝的关键字。
 2. `call` 里先校验必填参数，缺失时返回 `{"ok": false, "error", "hint", "example"}`。
-3. 封装层调用放进 `try`：失败 `logger.error` 并返回 `{"ok": false, "error": "<动作>失败: <异常>"}`。解析本地路径的代码最好也放进 `try`，避免像图片、视频工具那样把 `ValueError` 抛给 AstrBot。
+3. 封装层调用放进 `try`：失败 `logger.error` 并返回 `{"ok": false, "error": "<动作>失败: <异常>"}`。解析本地路径的代码最好也放进 `try`，避免像图片工具那样把 `ValueError` 抛给 AstrBot。
 4. 产出媒体就保存到 `cache_dir`，返回本地路径，并在 `hint` 里提醒模型用本地路径发送。
 5. 仅管理员可用的工具在 `call` 开头调用 `_admin_only_result(context)`。
 6. 在 `tools/__init__.py` 导出，在 `Main.__init__` 的 `self._tools` 里实例化；同步 `tests/test_plugin_wiring.py` 里的注册数量断言，以及 README 的工具表和数量；要对外开放时再扩展 SDK。
@@ -334,7 +338,9 @@ LLM 工具的 JSON 形态：
 - `mmx/llm_provider.py::register_provider_adapter_type` 在 `Main.initialize` 中把 `minimax_code` 注册进 AstrBot 适配器表（幂等）；`terminate` 时移除。WebUI「新增供应商」的类型列表里始终可以选择它，界面显示的名称就是 `minimax_code`（见 `docs/images/add-provider-minimax-code.png`）。
 - `MiniMaxCodeProvider` 继承 AstrBot 的 `ProviderAnthropic`，用 Claude Messages 协议直连 `agent.minimax.cn` / `agent.minimax.io` 的 `/mavis/api/v1/llm`。
 - 提供商源里的 API Base URL 与 API Key 只是占位提醒（`API_BASE_PLACEHOLDER`、`API_KEY_NOTICE`），实际令牌由插件注入；令牌到期或遇到 401 时自动刷新并重试（第 4 节）。
-- 「获取模型列表」调用 `get_models`：从公开目录 `/mavis/api/v1/models` 拉取（无需登录，超时 10 秒），结果在模块级缓存 300 秒并按区域区分，失败回退 `DEFAULT_MODELS`（`MiniMax-M3.1-Flash`、`MiniMax-M3`）。插件写入的默认模型条目，`max_context_tokens` 为 `DEFAULT_CONTEXT_TOKENS`（512000）。
+- 「获取模型列表」和首次 M4 请求共用当前地区的公开目录 `/mavis/api/v1/models`，按 `ttlSeconds` 缓存。目录不可用时，插件缓存地区快照 300 秒。其他模型的对话不拉目录。
+- 在线列表保留目录排序；离线列表包含 M3.1-Flash、M3 和 M4。M3.1-Flash 仍是插件默认模型，两个 M3 模型按 512000 注册。M4 按 400000 注册，目录另有 1000000 可选。
+- 普通和流式请求都按实际模型选择策略。M4 省略 `thinking`，在 `output_config` 中只设置 `effort`。显式档位按目录的 `effort_options` 校验；未指定时读取工作台设置。`default` 跟随 `default_effort`，离线快照为国内站 `default`、国际站 `max`。
 - 区域：请求区域只跟随 `/mmx login` 的登录区域，提供商源配置里不再需要 `region`（旧配置里的该字段被忽略，未登录时兜底国内站）。实现是出站请求的 httpx 事件钩子 `_rewrite_outgoing_headers`：按当前登录区域改写目标主机，路径和查询不变，所以切换区域无需重载。
 
 提供商源与自动创建开关 `auto_create_provider_source`，状态由 `Main._ensure_provider_source` 判定，存于 `Main._provider_source_state`：
@@ -356,6 +362,7 @@ LLM 工具的 JSON 形态：
 - `text_chat`、`text_chat_stream` 入口从调用参数取会话键（`conversation_id`、`umo`、`session_id`，或第二个位置参数）；取不到就生成请求级随机键，同一次 401 重试内保持稳定。出站钩子读这个会话键，没有时再看请求扩展和 `x-astrbot-conversation-id` 头。
 - 请求头按白名单重建（`_rewrite_outgoing_headers`）：先删除除传输头（`accept-encoding`、`connection`、`content-length`、`host`）以外的全部头，再写入 `User-Agent: MiniMaxAgent`、`X-Mavis-Session-Id`、`X-Mavis-Agent-Id`、`X-Mavis-Timezone-Offset`、`anthropic-version`、`Content-Type`、`Accept`（请求体 `stream` 为真时是 `text/event-stream`）和 `Authorization: Bearer <OAuth 令牌>`。
 - 因此 AstrBot 头、SDK 遥测头和提供商源里的 `custom_headers` 都不会透传。
+- 当前 AstrBot 的 `tool_loop_agent_runner._iter_llm_responses` 向提供商传入 `session_id` 和 `conversation_id`，不提供桌面端使用的轮次 ID 或阶段。因此插件省略 `X-Mavis-Turn-Id` 和 `X-Mavis-Turn-Phase`，不会用会话 ID 代替轮次 ID。
 
 运行时回退、卸载与签到：
 
@@ -466,7 +473,7 @@ LLM 工具的 JSON 形态：
 
 - 「团队方案（Team Plan）」看板始终是前端演示数据，本插件没有对应的后端接口。
 - 离线预览（页面未连上后端）时才会出现的演示内容：终端示例日志与「+ 模拟实时事件」、画布「+ 新建规格便签」按钮、媒体实验室的示例搜图结果、溯源来源和音轨。
-- 顶部状态栏的推理强度档位由 `config/effort` 路由写入配置项 `thinking_effort`（取值限于 `EFFORT_LEVELS`）。它只是偏好记录，不参与本插件发给 MiniMax 的任何请求。
+- 顶部状态栏通过 `config/effort` 保存 `thinking_effort`。M4 和 M3.1-Flash 在下一次请求读取该档位，M3 不使用它。
 
 ## 11. 安全设计
 
@@ -520,6 +527,7 @@ CI（`.github/workflows/tests.yml`）：
 - `tests/test_llm_provider.py::provider_stubs`：补齐 `astrbot.core.provider.*` 与 `anthropic` 的桩并重新导入 `mmx.llm_provider`；`make_fake_context()` 返回带供应商管理器桩的 `(context, config, manager)`。涉及登录、提供商源、对话供应商的测试需要它们（`tests/test_login_api_key.py` 同时用了两者）。
 - HTTP 用 `httpx.MockTransport`，常见写法是 `client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))`。`ImageAPI.save`、`VideoAPI.download`、`SpeechAPI.save`、`VisionAPI` 取 URL 图片会自己创建 `httpx.AsyncClient`，测试里必须打补丁。
 - `tests/native_discovery.py`：可选的真实宿主契约测试，用真实的 `Context.get_registered_star` 与 `StarMetadata` 检查原生发现和生命周期。文件名不匹配 `test*.py`，`discover` 不会收集它，也不在仅依赖 httpx 的 CI 里；在装有 AstrBot 的环境用 `python -m unittest discover -s tests -p native_discovery.py -v` 运行。
+- 在装有 AstrBot 的环境运行 `python -B -m unittest discover -s tests -p native_llm_payload.py`，可用本地 HTTP 传输层检查模型覆盖、切区和最终出站 JSON，无需登录。
 
 给新指令或工具写测试：
 

@@ -36,7 +36,7 @@ features：`image.generate/video.generate/video.tasks/audio.synthesize/audio.tra
 下列方法均为 async；结果为 JSON 可序列化字典，不会发送消息或唤醒 Agent。
 
 ```python
-generate_image(prompt, *, subject_ref=None, **options) -> dict
+generate_image(prompt, *, subject_ref=None, reference_images=..., **options) -> dict
 generate_video(prompt, *, subject_image=None, **options) -> dict
 get_video_task(task_id, model=None) -> dict
 wait_video_task(task_id, *, poll_interval=None, timeout=None, model=None) -> dict
@@ -57,11 +57,15 @@ delete_file(file_id) -> dict
 
 | 方法 | 可选参数（未标默认值的参数缺省为 None） |
 |---|---|
-| generate_image | model, n=1, aspect_ratio, resolution（1K/2K/4K，H3 路由可用——登录或 model/default_image_model 为 MiniMax-H3-Image(-Highspeed)；落到 image-01 会报错）, width, height, response_format="url", prompt_optimizer=True, aigc_watermark=False, subject_reference, seed |
-| generate_video | model, first_frame_image, last_frame_image, subject_reference, callback_url, reference_images, reference_videos, reference_audios, duration, ratio |
+| generate_image | model, n=1, aspect_ratio, resolution（或 area，二选一）, size, width, height, response_format="url", prompt_optimizer=True, aigc_watermark=False, subject_reference, seed |
+| generate_video | model, first_frame_image, last_frame_image, subject_reference, callback_url, reference_images, reference_videos, reference_audios, duration, resolution, ratio |
 | synthesize_speech | model, voice（配置默认或 English_expressive_narrator）, speed, volume, pitch, emotion, text_normalization=False, latex_read=False, audio_format="mp3", sample_rate=32000, bitrate=128000, channels=1, language, subtitles=False, pronunciation |
 
-图片与语音合成返回原始 API 字典，不自动保存。生图双路由在提交请求前一次性决定（登录态与参数详见 commands.md 的 /mmx image），结果附 `meta.route`（matrix/open）与成功/失败计数（含 H3 的 usage/request_id），部分失败不跨路由重试；显式 model、自定义宽高、response_format=base64、加水印或关闭提示词优化固定走开放平台，其中 H3 模型走 `/v1/images/generations`（resolution 映射为 area、base64 映射为 b64_json、宽x高映射为 size、关优化映射为 disable_prompt_enhanced）；seed 与参考图仅 image-01 系列支持。视频创建只提交一次、返回原始响应；查询/等待复用既有 API，MiniMax-H3 查询归一化 `task` 字段，等待完成时增加 `video_url`。`wait_video_task` 缺省读取配置轮询间隔和超时，不重新创建。`download_video` 返回 `{ok: True, file_path: ...}`；H3 可传空 file_id 和已查询到的 video_url。
+图片和语音合成都不自动保存。普通文生图优先走 Matrix；在开放平台，H3 文生图使用 `/v1/images/generations`，编辑使用 `/v1/images/edits`。H3 结果的 `data.image_urls` 或 `data.image_base64` 保留成功项，`meta` 提供 `route`、`total_success`、`failed_items`、`usage` 和 `request_id`。请求超时、失败或部分成功都不重发。
+
+`reference_images` 接受 1–16 个字符串（URL、图片 data URI、`mm_file://` 或允许目录内路径），顺序就是图号。省略表示不编辑，显式传 `[]` 或 `None` 会报错。`model` 或 `default_image_model` 必须为 `MiniMax-H3-Image` 或 `MiniMax-H3-Image-Highspeed`；未指定 H3 时不会自动换模型。`subject_ref` 和旧 `subject_reference` 仍支持 image-01，在 H3 下可作为单图简写；三种入口互斥。输出张数、尺寸和提示词增强的限制见[图片参数表](commands.md#mmx-image)。
+
+视频创建只提交一次，返回含 `task_id` 的原始响应。查询和轮询 H3 任务时都传生成时的模型；成功后，`video_url` 是 `content.url` 的直链。`wait_video_task` 使用配置的轮询间隔和超时，不重新提交。`download_video("", video_url=...)` 下载 H3 直链，V1 使用 `file_id`；两者都返回 `{ok: True, file_path: ...}`。
 
 搜索、视觉、音色、文件方法返回原始响应。`get_quota` 查询配置中的所有 Key，返回 `{"accounts": [{"index": 1, "data": 原始额度响应}, ...]}`，不返回 Key；失败不吞成空成功。同步业务保留原异常和上游错误码，不自动重试计费请求。
 
@@ -70,5 +74,7 @@ delete_file(file_id) -> dict
 - 本地图片、音频、上传文件仅可读插件既有数据目录和配置允许的 AstrBot 临时目录，复用既有解析与符号链接约束；不把 SDK 参数当作受信任聊天附件。
 - 转写 `file` 不接受手写远端 URL；`out` 必须为插件数据目录内相对路径。字幕/详细 JSON/长文本缺省保存临时目录。结果为 `{ok, response_format, data, file_path?, warning?}`；保存失败保留文字，不重做请求。
 - 视频 `out` 仅允许数据目录内相对文件路径，缺省随机命名保存临时目录。
-- 首尾帧和角色参考互斥；H3 不支持角色一致性，参考媒体/duration/ratio 仅用于 H3；参考视频/音频仅 URL 或 `mm_file://`。
+- H3 支持单首帧、单尾帧或首尾帧，不支持角色参考。帧输入固定 `adaptive`，不能混用参考媒体。参考图、视频和音频分别传列表，最多 9 张、3 段和 3 段；参考视频/音频仅支持 URL 或 `mm_file://`。
+- `resolution`、`duration`、`ratio` 和多模态参考仅用于 H3。区域能力、默认值及 Lite/NC 的参考比例见[视频参数表](commands.md#mmx-video)。
+- 查询和轮询时，`model=None` 使用普通默认模型；如果首尾帧或角色参考的专属默认模型留空，生成请求不带模型，查询时传 `model=""` 走 V1。
 - 文件 SDK 是受信任插件协作接口，不代替消费者自己的用户权限检查。原命令/Tool 的管理员限制未改变。

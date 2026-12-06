@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from astrbot_plugin_mmx_cli_tool.mmx.utils import (  # noqa: E402
+    _strip_file_scheme,
     get_shared_temp_dir,
     resolve_data_path,
     resolve_image,
@@ -39,9 +40,19 @@ class PathSafetyTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_resolve_data_path_accepts_file_uri_inside_data_dir(self) -> None:
+        image = self.data_dir / "参考 图%20.jpg"
+        image.touch()
+        uri = image.as_uri()
+        for source in (uri, uri.replace("file:///", "file://localhost/", 1)):
+            with self.subTest(uri=source):
+                self.assertEqual(
+                    image.resolve(), resolve_data_path(str(self.data_dir), source)
+                )
+
+    def test_file_uri_preserves_unc_authority(self) -> None:
         self.assertEqual(
-            self.image.resolve(),
-            resolve_data_path(str(self.data_dir), self.image.as_uri()),
+            Path("//files.invalid/share/photo one.jpg"),
+            Path(_strip_file_scheme("file://files.invalid/share/photo%20one.jpg")),
         )
 
     def test_resolve_data_path_rejects_traversal_and_outside_absolute(self) -> None:

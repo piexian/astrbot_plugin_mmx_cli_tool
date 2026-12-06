@@ -6,46 +6,47 @@ import math
 from collections.abc import Iterable
 from typing import Any
 
+from .video_business import is_h3_video_model_name
+
 VIDEO_QUOTA_MODEL_KEYWORDS = ("video", "hailuo", "t2v", "i2v", "s2v", "视频")
-
-
-def is_video_quota_model(model: object) -> bool:
-    return any(word in str(model or "").lower() for word in VIDEO_QUOTA_MODEL_KEYWORDS)
-
-
-# 额度接口返回计划级模型名（如 general、video），请求里是具体模型 ID，靠关键字归类
 QUOTA_MODEL_FAMILIES: dict[str, tuple[str, ...]] = {
-    "video": ("video", "hailuo", "t2v", "i2v", "s2v", "h3", "视频"),
+    "video": VIDEO_QUOTA_MODEL_KEYWORDS,
     "image": ("image", "t2i", "图片", "绘图"),
     "speech": ("speech", "audio", "tts", "asr", "transcri", "语音", "音频"),
     "text": ("text", "chat", "general", "文本", "对话", "通用"),
 }
 
 
+def _quota_model_family(model: str) -> str:
+    if is_h3_video_model_name(model):
+        return "video"
+    lowered = model.lower()
+    for family, keywords in QUOTA_MODEL_FAMILIES.items():
+        if any(word in lowered for word in keywords):
+            return family
+    return ""
+
+
+def is_video_quota_model(model: object) -> bool:
+    return _quota_model_family(str(model or "")) == "video"
+
+
 def resolve_quota_model(model: str, known: Iterable[str]) -> str:
     """把请求模型映射成额度接口返回的模型名；对不上时返回空串。"""
-    name = str(model or "").strip()
+    name = str(model or "").strip().lower()
     if not name:
         return ""
-    lowered = name.lower()
-    for candidate in known:
-        if str(candidate).lower() == lowered:
-            return str(candidate)
+    candidates = tuple(map(str, known))
+    for candidate in candidates:
+        if candidate.lower() == name:
+            return candidate
 
-    family = next(
-        (
-            fam
-            for fam, words in QUOTA_MODEL_FAMILIES.items()
-            if any(word in lowered for word in words)
-        ),
-        "",
-    )
+    family = _quota_model_family(name)
     if not family:
         return ""
-    for candidate in known:
-        text = str(candidate).lower()
-        if any(word in text for word in QUOTA_MODEL_FAMILIES[family]):
-            return str(candidate)
+    for candidate in candidates:
+        if _quota_model_family(candidate) == family:
+            return candidate
     return ""
 
 
@@ -66,7 +67,7 @@ def _to_int(value: Any) -> int | None:
 
 def _to_percent(value: Any) -> float | None:
     number = _to_number(value)
-    return max(0, min(100, number)) if number is not None else None
+    return min(100, number) if number is not None and number >= 0 else None
 
 
 def resolve_window_quota(
@@ -149,6 +150,12 @@ def normalize_model_quota(item: dict[str, Any]) -> dict[str, Any]:
     for name, prefix, time_prefix in (
         ("current", "current_interval", ""), ("weekly", "current_weekly", "weekly_")
     ):
+        status = _to_int(item.get(f"{prefix}_status"))
+        unlimited = (
+            is_unlimited_weekly_quota(item)
+            if name == "weekly"
+            else not unavailable and status == 3
+        )
         percent = item.get(f"{prefix}_remaining_percent")
         window: dict[str, Any] = resolve_window_quota(
             total=item.get(f"{prefix}_total_count"),
@@ -157,13 +164,15 @@ def normalize_model_quota(item: dict[str, Any]) -> dict[str, Any]:
             remaining_percent=percent,
         )
         window.update(
-            remaining_percent=resolve_remaining_percent(percent, window),
-            status=_to_int(item.get(f"{prefix}_status")),
+            remaining_percent=(
+                100 if unlimited else resolve_remaining_percent(percent, window)
+            ),
+            status=status,
             remains_time=_to_int(item.get(f"{time_prefix}remains_time")),
             start_time=_to_int(item.get(f"{time_prefix}start_time")),
             end_time=_to_int(item.get(f"{time_prefix}end_time")),
             unavailable=unavailable,
-            unlimited=name == "weekly" and is_unlimited_weekly_quota(item),
+            unlimited=unlimited,
         )
         boost = _to_number(item.get("weekly_boost_permille")) if name == "weekly" else None
         window["boosted"] = boost is not None and boost != 1000
@@ -229,19 +238,31 @@ def merge_quota_models(models: list[dict[str, Any]]) -> dict[str, dict[str, Any]
     return merged
 
 
+def finite_window_remaining(window: dict[str, Any]) -> int | None:
+    """Return a finite count or a confirmed zero percent, ignoring 0/0 placeholders."""
+    if window["unavailable"] or window["unlimited"]:
+        return None
+    total = window["total"]
+    if total is not None and total > 0 and window["remaining"] is not None:
+        return window["remaining"]
+    return 0 if window["remaining_percent"] == 0 else None
+
+
 def summarize_keypool_quota(item: dict[str, Any]) -> dict[str, int | bool | None]:
     normalized = normalize_model_quota(item)
     current, weekly = normalized["current"], normalized["weekly"]
-    remaining = current["remaining"]
-    if current["unavailable"]:
+    remaining = finite_window_remaining(current)
+    weekly_remaining = finite_window_remaining(weekly)
+    if current["unavailable"] or weekly_remaining == 0:
         remaining = 0
-    elif remaining is None and current["total"] is None:
-        remaining = weekly["remaining"]
+    elif current["unlimited"] or (remaining is None and not current["total"]):
+        remaining = weekly_remaining
     return {
         "total": current["total"], "used": current["used"],
+        "current_unlimited": current["unlimited"],
         "remaining": remaining if remaining is not None else -1,
         "weekly_total": weekly["total"], "weekly_used": weekly["used"],
-        "weekly_remaining": weekly["remaining"], "weekly_unlimited": weekly["unlimited"],
+        "weekly_remaining": weekly_remaining, "weekly_unlimited": weekly["unlimited"],
     }
 
 

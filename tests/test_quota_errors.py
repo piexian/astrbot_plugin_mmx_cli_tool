@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from support import plugin_modules
 
 from astrbot_plugin_mmx_cli_tool.mmx.errors import (  # noqa: E402
     ErrorCategory, classify_error, friendly_message,
@@ -85,6 +88,19 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual("12小时额度", quota_window_label(normalize_model_quota(quota())["current"]))
         self.assertEqual("当前周期额度", quota_window_label({}))
         self.assertEqual("1天额度", quota_window_label({"start_time": 0, "end_time": 86400000}))
+
+    def test_h3_quota_label_uses_the_matching_window(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        main, _ = self.enterContext(plugin_modules(Path(root)))
+        for name, expected in (
+            ("MiniMax-H3-Max", (True, "周额度", 800)),
+            ("MiniMax-H3-Image", (False, "12小时额度", 80)),
+        ):
+            with self.subTest(model=name):
+                row = main.MCodeWebAPI._format_model_remain(quota(model_name=name))
+                self.assertEqual(
+                    expected, (row["is_video"], row["window_label"], row["remaining"])
+                )
 
     def test_boost_and_multi_key_weighting(self):
         a = normalize_model_quota(quota(weekly_boost_permille=1500))

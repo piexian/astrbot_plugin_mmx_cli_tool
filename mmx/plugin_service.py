@@ -16,9 +16,8 @@ from .utils import (
     resolve_data_path,
     resolve_image,
     resolve_local_input_path,
-    resolve_subject_reference,
 )
-from .video_business import validate_h3_subject, validate_video_mode
+from .video_business import validate_reference_media
 
 FEATURES = (
     "image.generate",
@@ -188,47 +187,16 @@ class MiniMaxService:
         self._changed.set()
 
     @_business
-    async def generate_image(self, prompt, *, subject_ref=None, **options) -> dict:
-        p = self._plugin
-        _text(prompt, "prompt")
-        # Raw subject_reference is not a trusted-local input; normalize each image below.
-        refs = options.pop("subject_reference", None)
-        if refs and subject_ref:
-            raise ValueError("subject_ref 与 subject_reference 不能同时使用")
-        _options(p._image.generate, options, prompt=prompt, subject_reference=None)
-        _optional_texts(options, ("model", "aspect_ratio", "resolution"))
-        if subject_ref is not None:
-            _text(subject_ref, "subject_ref")
-        if options.get("seed") is not None and type(options["seed"]) is not int:
-            raise ValueError("seed 必须为整数")
-        n = options.get("n", 1)
-        if type(n) is not int or not 1 <= n <= 9:
-            raise ValueError("n 必须为 1-9 的整数")
-        width, height = options.get("width"), options.get("height")
-        if (width is None) != (height is None):
-            raise ValueError("width 和 height 必须同时提供")
-        for size in (width, height):
-            if size is not None and (
-                type(size) is not int or not 512 <= size <= 2048 or size % 8
-            ):
-                raise ValueError("尺寸必须为 512-2048 且为 8 的倍数")
-        if options.get("response_format", "url") not in ("url", "base64"):
-            raise ValueError("response_format 必须为 url 或 base64")
-        if options.get("resolution") not in (None, "1K", "2K", "4K"):
-            raise ValueError("resolution 必须为 1K、2K 或 4K")
-        for name in ("prompt_optimizer", "aigc_watermark"):
-            if name in options and type(options[name]) is not bool:
-                raise ValueError(f"{name} 必须为布尔值")
-        if subject_ref:
-            refs = await resolve_subject_reference(
-                subject_ref,
-                data_dir=str(p._plugin_data_dir),
-                extra_allowed_dirs=p._extra_dirs,
-            )
-        elif refs:
-            refs = await self._image_refs(refs)
-        self._check()
-        return await p._image.generate(prompt, subject_reference=refs, **options)
+    async def generate_image(
+        self, prompt, *, subject_ref=None, reference_images=..., **options
+    ) -> dict:
+        return await self._plugin._image.generate(
+            prompt,
+            subject_ref=subject_ref,
+            reference_images=reference_images,
+            _before_submit=self._check,
+            **options,
+        )
 
     async def _image_refs(self, refs):
         if not isinstance(refs, list):
@@ -268,44 +236,21 @@ class MiniMaxService:
         _text(prompt, "prompt")
         refs = options.pop("subject_reference", None)
         first, last = options.get("first_frame_image"), options.get("last_frame_image")
-        validate_video_mode(first, last, subject_image or refs, options.get("model"))
         if subject_image and refs:
             raise ValueError("subject_image 与 subject_reference 不能同时使用")
-        options["model"] = (
-            options.get("model")
-            or (
-                p._default_video_sef_model
-                if first and last
-                else p._default_video_subject_model
-                if subject_image or refs
-                else p._default_video_model
-            )
-            or None
-        )
-        model = options["model"]
         _options(p._video.generate, options, prompt=prompt, subject_reference=None)
-        _optional_texts(options, ("model", "ratio", "callback_url"))
-        validate_video_mode(first, last, subject_image or refs, model)
-        validate_h3_subject(model, subject_image or refs)
-        v2_names = (
-            "reference_images",
-            "reference_videos",
-            "reference_audios",
-            "duration",
-            "ratio",
+        _optional_texts(options, ("model", "ratio", "resolution", "callback_url"))
+        validate_reference_media(
+            options.get("reference_images"),
+            options.get("reference_videos"),
+            options.get("reference_audios"),
         )
-        if model != "MiniMax-H3" and any(
-            options.get(name) is not None for name in v2_names
-        ):
-            raise ValueError("参考媒体、duration 和 ratio 仅支持 MiniMax-H3")
-        if options.get("duration") is not None and type(options["duration"]) is not int:
-            raise ValueError("duration 必须为整数")
+        options["model"], _ = p._video.resolve_generation_model(
+            options.get("model"), first, last, subject_image or refs
+        )
         for name in ("first_frame_image", "last_frame_image"):
             if options.get(name):
                 options[name] = await self._resolve_image(options[name])
-        for name in ("reference_images", "reference_videos", "reference_audios"):
-            if options.get(name) is not None and not isinstance(options[name], list):
-                raise ValueError(f"{name} 必须为列表")
         if options.get("reference_images"):
             options["reference_images"] = [
                 await self._resolve_image(v) for v in options["reference_images"]
@@ -333,9 +278,7 @@ class MiniMaxService:
         _text(task_id, "task_id")
         _optional_texts({"model": model}, ("model",))
         p = self._plugin
-        return await p._video.get_task(
-            task_id, model=model or p._default_video_model or None
-        )
+        return await p._video.get_task(task_id, model=model)
 
     @_business
     async def wait_video_task(
@@ -358,7 +301,7 @@ class MiniMaxService:
             task_id,
             poll_interval=interval,
             timeout=deadline,
-            model=model or p._default_video_model or None,
+            model=model,
         )
 
     @_business

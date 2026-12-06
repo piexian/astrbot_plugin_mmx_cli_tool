@@ -57,7 +57,7 @@
 - 空格写法：值会一直读到下一个以 `--` 开头的词为止，所以多个词的值不用加引号，例如 `--lyrics 第一句 第二句`。
 - 等号写法：只读等号后面紧挨着的那一个词。值里有空格时，要用双引号括起来，例如 `--pronunciation="处理/(chu li)"`。
 - **描述要写在所有参数之前。** 如果把描述写在带值的参数后面，它会被当成那个参数的值。想把描述放后面，用 `--prompt`（图片、视频）或 `--text`（语音合成）显式指定；这时命令后面直接写的描述文字会被忽略。
-- 同一个参数写了多次，后面的覆盖前面的。只有 `--pronunciation` 例外，见下面「可重复的参数」。
+- 同一个参数写了多次，通常以后面的值为准。`--pronunciation` 和 `--reference-image` 会按出现顺序累积，见下面「可重复的参数」。
 
 **引号**：
 
@@ -72,7 +72,7 @@
 - 等号后面的值不区分大小写：`true`、`1`、`yes`、`on` 表示开，`false`、`0`、`no`、`off` 表示关；写别的值会回复「布尔参数值无效」。
 - 不能写成 `--prompt-optimizer false`：`false` 会被当成描述文字的一部分。
 
-**可重复的参数**：只有语音合成的 `--pronunciation`，写几次就累积几条。
+**可重复的参数**：语音合成的 `--pronunciation` 每次增加一条读音，H3 图片编辑的 `--reference-image` 每次增加一张参考图。第一张对应图 1，第二张对应图 2，最多 16 张。
 
 **可以省略值的参数**：图片的 `--subject-ref`，视频的 `--first-frame`、`--last-frame`、`--subject-image`。不写值时，插件会从你发的消息或引用的消息里取图片。“不写值”指它后面紧跟的是下一个以 `--` 开头的参数，或者消息已经结束；如果后面跟着普通文字，那段文字会被当成它的值。所以这几个参数要放在描述的后面，且它们后面只能接其他参数。
 
@@ -208,7 +208,7 @@
 - 账号：用户名和邮箱。
 - 积分余额，以及「积分兜底」是否开启。
 - 积分明细：最多列出前 3 条（剩余、总额、到期日），再给出共几条、剩余合计。
-- 套餐余量：最多列出 5 个模型的剩余次数。
+- 套餐余量：最多列出 5 个模型，分别显示当前周期和周额度；旧响应只显示剩余次数。
 - 签到：当前周期共几天，今天是第几天、对应多少积分。
 
 此指令没有参数。
@@ -219,23 +219,24 @@
 
 **用法**：`/mmx image <描述> [参数]`
 
-按文字描述生成图片，生成后发送到当前聊天。路由在提交请求前一次性决定：已登录 MiniMax Code 走桌面网关 H3 Image；显式指定 `--model`、自定义宽高、`--seed`、参考图、加水印或关闭提示词优化时走开放平台。`default_image_model` 或 `--model` 为 `MiniMax-H3-Image` / `MiniMax-H3-Image-Highspeed` 时走开放平台 H3 文生图（`/v1/images/generations`，`--resolution` 映射为 `area`）。超时或部分成功不自动换路重试，部分失败会在日志中记录；`seed` 与参考图仅 image-01 系列支持，H3 模型传入会直接报错。
+普通文生图优先使用已登录的 Matrix 网关。指定模型、参考图、自定义尺寸、seed、base64 返回、水印或关闭提示词增强时走开放平台。`MiniMax-H3-Image` 与 `MiniMax-H3-Image-Highspeed` 的文生图使用 `/v1/images/generations`；提供参考图时只请求 `/v1/images/edits`，不会因为超时、错误或部分成功而重发。部分成功时保留成功图片。
 
 **参数**
 
 | 参数 | 别名 | 取值/类型 | 默认 | 说明 |
 |------|------|------|------|------|
 | `--prompt` | — | 文本 | — | 描述的显式写法。写了它，命令后面直接写的描述会被忽略 |
-| `--model` | — | 文本 | 不写，按登录态自动路由 | 显式指定图片模型将强制走开放平台；不写时 MiniMax Code 登录走 H3 Image，API Key 模式用配置项 `default_image_model`（`image-01` 系列走 `/v1/image_generation`，`MiniMax-H3-Image` / `MiniMax-H3-Image-Highspeed` 走 `/v1/images/generations`） |
-| `--aspect-ratio` | `--aspectRatio` | 文本 | 不写，不传给服务器 | 图片比例，如 `1:1`、`16:9` |
-| `--resolution` | — | `1K`、`2K`、`4K` | 不写，服务端默认 | H3 Image 路由（登录或 H3 模型）可用，映射为 H3 的 `area`；落到 image-01 时报错 |
-| `--n` | — | 整数 1 到 9 | `1` | 一次生成几张。注意：指令只会发送第一张 |
-| `--seed` | — | 整数 | 不写 | 随机种子，相同种子更容易得到相似的图 |
-| `--width` | — | 整数，512 到 2048，且是 8 的倍数 | 不写 | 自定义宽度，必须和 `--height` 一起写 |
-| `--height` | — | 整数，512 到 2048，且是 8 的倍数 | 不写 | 自定义高度，必须和 `--width` 一起写 |
-| `--prompt-optimizer` | `--promptOptimizer` | 开关 | 开启 | 让系统帮你优化描述；关闭写 `--prompt-optimizer=false`。H3 模型上关闭时必须同时指定 `--aspect-ratio` 或 `--width/--height`（服务端要求），否则报错 |
+| `--model` | — | 文本 | 自动路由 | 显式模型使用开放平台；未指定时，开放平台使用 `default_image_model` |
+| `--aspect-ratio` | `--aspectRatio` | `X:Y` | 服务端默认 | H3 支持 `auto`，或 X、Y 各为 1–300 且比例在 1:3 到 3:1 之间 |
+| `--resolution` | `--area` | `1K`、`2K`、`4K` | 服务端默认 | 两个名称只能用一个；Matrix 发送 `resolution`，开放平台 H3 发送 `area`，image-01 不支持 |
+| `--n` | — | 整数 | `1` | 开放平台 H3 可生成 1–10 张，Matrix 和 image-01 为 1–9 张；指令只发送第一张 |
+| `--seed` | — | 整数 | 不写 | 仅 image-01 支持 |
+| `--width`、`--height` | — | 成对的整数 | 不写 | image-01 每边为 512–2048 且是 8 的倍数；开放平台 H3 按下述面积和比例校验 |
+| `--size` | — | `auto` 或 `宽x高` | 不写 | 仅开放平台 H3，不能和 `--width`、`--height` 混用 |
+| `--prompt-optimizer` | `--promptOptimizer` | 开关 | 开启 | H3 编辑不能关闭；H3 文生图关闭时必须指定明确的尺寸或非 `auto` 比例 |
 | `--aigc-watermark` | `--aigcWatermark` | 开关 | 关闭 | 给图片加「AI 生成」水印 |
-| `--subject-ref` | `--subjectRef` | 可省略值，写法见下 | 不用 | 角色参考，让人物保持一致 |
+| `--subject-ref` | `--subjectRef` | 可省略值 | 不用 | image-01 角色参考，也可作为 H3 单图编辑简写 |
+| `--reference-image` | — | 每次一张，可重复 | 不用 | H3 编辑专用，按出现顺序对应图 1 至图 16；不能与 `--subject-ref` 同用 |
 | `--response-format` | `--responseFormat` | `url` 或 `base64` | `url` | 服务器返回图片的方式，一般不用改 |
 | `--out`、`--out-dir`、`--out-prefix` | — | 不支持 | — | 写了会被拒绝：「AstrBot 会自动保存并发送图片，不支持 --out 指定服务器路径」（后两个同理） |
 
@@ -246,6 +247,11 @@
 - `--subject-ref`（不写值）：使用当前消息或引用消息里的第一张图片；找不到图片时回复让你补充。
 - 图片是链接就直接用；是文件路径时必须在插件数据目录或 AstrBot 临时目录内，见[图片和音频从哪里来](#图片和音频从哪里来)。
 
+`--reference-image` 接受 HTTP(S) URL、图片 base64 data URI、`mm_file://文件ID` 和允许目录内的文件。只有显式模型或默认模型为 H3 时才会编辑；没有配置模型或默认是 image-01 时，传该参数会在本地报错。H3 的 `mm_file://` 引用须来自按 `image_generation_input` 用途上传的图片。
+
+H3 编辑的整个 JSON 请求体上限为 64 MiB，本地图片和 data URI 都按编码后的大小累计；超过上限时请改用 URL 或文件 ID。
+开启 HTTP 正文预览时，H3 请求的图片引用和响应的 URL、Base64 字段会被隐藏。
+
 **示例**
 
 ```
@@ -253,6 +259,7 @@
 /mmx image 赛博朋克夜景 --width 1024 --height 768 --seed 42 --aigc-watermark
 /mmx image 让这个角色在海边散步 --subject-ref
 /mmx image 一杯咖啡 --prompt-optimizer=false
+/mmx image 把图1改成图2的画风 --model MiniMax-H3-Image --reference-image a.png --reference-image b.jpg
 ```
 
 第 3 条需要同时附带或引用一张角色图片。
@@ -260,10 +267,10 @@
 **限制与注意**
 
 - `--n` 写多张时，插件会向服务器要求生成多张，但指令只发送第一张。想拿到所有图片，让 AI 调用工具，工具会保存并返回全部图片的路径。
-- `--width` 和 `--height` 只写一个会报错「--width 和 --height 必须同时提供」；不在范围内或不是 8 的倍数会报错「--width 必须在 512-2048 之间且为 8 的倍数」。
-- 图片先下载到 AstrBot 临时目录再发送；下载失败时，改为直接用服务器返回的远程图片地址发送。
+- H3 的描述去掉首尾空白后最长 32,000 字符。显式宽高或 `--size 宽x高` 的面积须为 655,360–20,000,000 像素，比例为 1:3–3:1（均含边界），不能再传 `--area`、`--resolution` 或 `--aspect-ratio`。`--size auto` 可配合比例与面积档位。
+- H3 默认使用 JPEG；`--response-format base64` 的所有输出总面积最多为 80,000,000 像素，自动尺寸按面积档位计算（默认 4K）。保存时按照实际 JPEG、PNG 或 WebP 内容选择扩展名。下载失败时，指令会尝试发送已有的远程链接。
 
-**对应 LLM 工具**：`mmx_generate_image`。参数名是驼峰写法：`prompt`、`model`、`aspectRatio`、`n`、`seed`、`width`、`height`、`promptOptimizer`、`aigcWatermark`、`subjectRef`、`responseFormat`。差别：工具的 `subjectRef` 必须写值，不会自动取消息里的图片；工具会返回所有图片的本地路径。
+**对应 LLM 工具**：`mmx_generate_image`。用 `referenceImages` 字符串数组按顺序传参考图，省略表示文生图，空数组会报错。`subjectRef` 必须写值，不自动取聊天图片。工具返回所有已保存图片的本地路径。其他驼峰参数为 `aspectRatio`、`promptOptimizer`、`aigcWatermark` 和 `responseFormat`。
 
 ## /mmx video
 
@@ -278,21 +285,23 @@
 - 同时加 `--first-frame` 和 `--last-frame`：首尾帧视频，用配置项 `default_video_sef_model` 的模型（默认 `MiniMax-Hailuo-02`）。
 - 加 `--subject-image`：角色参考视频，让人物保持一致，用配置项 `default_video_subject_model` 的模型（默认 `S2V-01`）。
 - 其他情况用配置项 `default_video_model` 的模型（默认 `MiniMax-Hailuo-2.3`）。写了 `--model` 则以它为准。
+- 如果首尾帧或角色参考的专属默认模型留空，插件按 V1 提交，不发送 `model`，也不改用普通默认模型。
 
 **参数**
 
 | 参数 | 别名 | 取值/类型 | 默认 | 说明 |
 |------|------|------|------|------|
 | `--prompt` | — | 文本 | — | 描述的显式写法。写了它，命令后面直接写的描述会被忽略 |
-| `--model` | — | 文本 | 按上面的规则自动选 | 指定视频模型，一般不用写。`MiniMax-H3` 有额外参数，见下 |
+| `--model` | — | 视频模型名 | 按上面的规则自动选 | 显式指定的模型优先；H3 系列按当前开放平台区域走 V2，旧视频模型走 V1 |
 | `--first-frame` | `--firstFrame` | 可省略值：图片链接、文件路径 | 不用 | 起始帧图片。不写值则使用消息里的图片 |
-| `--last-frame` | `--lastFrame` | 可省略值：图片链接、文件路径 | 不用 | 结束帧图片，必须同时写 `--first-frame`。不写值则使用消息里的图片 |
+| `--last-frame` | `--lastFrame` | 可省略值：图片链接、文件路径 | 不用 | H3 可单独使用尾帧，V1 必须同时提供首帧。不写值则使用消息里的图片 |
 | `--subject-image` | `--subjectImage` | 可省略值：图片链接、文件路径 | 不用 | 角色参考图，让人物保持一致。不写值则使用消息里的图片；不能和首尾帧一起用 |
 | `--callback-url` | `--callbackUrl` | 网址（URL） | 不用 | 视频完成后的回调地址 |
 | `--no-wait` | `--async` | 开关 | 关闭 | 提交后马上返回任务编号 `task_id`，不等待完成 |
 | `--poll-interval` | `--pollInterval` | 整数（秒） | 配置项 `video_poll_interval`（默认 `5`） | 等待期间每隔几秒查一次进度 |
-| `--duration` | — | 整数 4 到 15（秒） | `5` | 视频时长。仅 `MiniMax-H3` 模型有效，其他模型会忽略 |
-| `--ratio` | — | `adaptive`、`21:9`、`16:9`、`4:3`、`1:1`、`3:4`、`9:16` | 有图片输入时 `adaptive`，纯文字时 `16:9` | 画面比例。仅 `MiniMax-H3` 模型有效，其他模型会忽略 |
+| `--duration` | — | 整数秒 | `5` | 仅限 H3；Max 系列 5–15 秒，其他 4–15 秒 |
+| `--resolution` | — | 见下表 | 普通 H3 为 `2K`，其他为 `768P` | 仅限 H3 |
+| `--ratio` | — | `adaptive`、`21:9`、`16:9`、`4:3`、`1:1`、`3:4`、`9:16` | 纯文字 `16:9`；帧输入 `adaptive` | 仅限 H3；纯文字不能用 `adaptive`，首帧或尾帧会按输入图片自动定比例 |
 | `--download` | — | 不支持 | — | 写了会被拒绝：「AstrBot 会自动下载并发送视频，不支持 --download 指定服务器路径」 |
 
 关于从消息里取图片：`--first-frame`、`--last-frame`、`--subject-image` 不写值时，按下面的方式取图（图片来源见[图片和音频从哪里来](#图片和音频从哪里来)）：
@@ -307,21 +316,32 @@
 /mmx video 海边日落，海浪轻轻拍打
 /mmx video 让图里的人挥手 --first-frame
 /mmx video 从白天到夜晚 --first-frame --last-frame --no-wait
-/mmx video 一只猫在弹钢琴 --model MiniMax-H3 --duration 8 --ratio 16:9
+/mmx video 一只猫在弹钢琴 --model MiniMax-H3-Max --duration 8 --resolution 480P --ratio 16:9
 ```
 
 第 2 条需要同时附带或引用一张图片，第 3 条需要两张。
 
 **限制与注意**
 
-- 同时写 `--subject-image` 和 `--first-frame`/`--last-frame` 会报错；只写 `--last-frame` 不写 `--first-frame` 也会报错。
-- `MiniMax-H3` 不支持角色参考，写 `--subject-image` 会提示改用参考图片（参考图片只有 AI 工具支持，指令里没有这个参数）。
-- `MiniMax-H3` 的输出固定为 2K。纯文字生成时必须指定具体比例，不能用 `adaptive`；`--ratio` 不在上面的列表里、`--duration` 不在 4 到 15 之间，都会回复「视频生成失败」并说明原因。想用 `MiniMax-H3`，写 `--model MiniMax-H3`，或把配置项 `default_video_model` 改成它。
-- 等待时间上限是配置项 `video_timeout`（默认 `600` 秒）。超时只是不再等，视频仍在 MiniMax 后台生成，机器人会告诉你任务编号 `task_id`，并提示前往 MiniMax 控制台查看。
-- `--no-wait` 和超时返回的 `task_id` 没有对应的指令来查询，可以让 AI 调用 `mmx_video_task_get` 查进度、`mmx_video_download` 下载；查询 `MiniMax-H3` 的任务时，需要告诉 AI 模型是 `MiniMax-H3`。
-- 视频先下载到 AstrBot 临时目录再发送；下载失败时，如果服务器给了视频直链（`MiniMax-H3` 会给），就直接发送这个链接，否则回复「视频生成完成，但下载失败」。
+H3 视频模型以当前开放平台的区域为准。表中后缀接在 `MiniMax-H3` 后面，例如 `MiniMax-H3-Max`。
 
-**对应 LLM 工具**：`mmx_generate_video`，另有 `mmx_video_task_get`（查进度）和 `mmx_video_download`（下载）。参数名是驼峰写法：`prompt`、`model`、`firstFrame`、`lastFrame`、`subjectImage`、`callbackUrl`、`noWait`、`pollInterval`、`duration`、`ratio`。差别：工具还支持只给 `MiniMax-H3` 用的 `referenceImages`（最多 9 张）、`referenceVideos`（最多 3 个）、`referenceAudios`（最多 3 个，必须配合参考图或参考视频），指令里没有这些参数；工具的图片参数必须写值，不会自动取消息里的图片。
+| 模型 | 国内区分辨率 | 国际区分辨率 | 时长 |
+|---|---|---|---|
+| `MiniMax-H3` | 768P、2K | 480P、768P、2K | 4–15 秒 |
+| `-Highspeed`、`-Lite` | 480P、768P | 480P、768P | 4–15 秒 |
+| `-Max` | 480P、768P | 480P、768P | 5–15 秒 |
+| `-Max-Turbo` | 不支持 | 480P、768P | 5–15 秒 |
+| `-MG` | 不支持 | 768P、2K | 4–15 秒 |
+| `-NC` | 不支持 | 480P、768P | 4–15 秒 |
+
+- 角色参考不能与帧输入混用。H3 不支持 `--subject-image`；多模态参考可通过工具或 SDK 提供，不能和首尾帧混用。
+- 多模态参考默认使用 `adaptive`，但 Lite 和 NC 必须用具体比例，省略时插件发送 `16:9`。这两个模型使用首帧或尾帧时仍按 `adaptive` 处理。
+- 当前区域不支持的 H3 模型、分辨率或时长会在提交前报错，不会改走 V1。
+- 等待时间上限是配置项 `video_timeout`（默认 `600` 秒）。超时只是不再等，视频仍在 MiniMax 后台生成，机器人会告诉你任务编号 `task_id`，并提示前往 MiniMax 控制台查看。
+- 拿到 `task_id` 后，可以让 AI 用 `mmx_video_task_get` 查询，并传入生成时的模型名。一般默认模型可以省略；如果生成结果中的 `model` 是空字符串，查询时也传空字符串以使用 V1。
+- 插件先把视频下载到 AstrBot 临时目录再发送。H3 直接下载查询返回的 `video_url`，下载失败时改发直链；V1 用 `file_id` 下载。
+
+**对应 LLM 工具**：`mmx_generate_video`、`mmx_video_task_get`、`mmx_video_download`。生成工具参数为 `prompt`、`model`、`firstFrame`、`lastFrame`、`subjectImage`、`callbackUrl`、`noWait`、`pollInterval`、`duration`、`resolution`、`ratio`。H3 还接受 `referenceImages`（最多 9 张）、`referenceVideos`（最多 3 个）、`referenceAudios`（最多 3 个，需配合参考图或视频）。工具的图片参数必须写值，不会自动取消息里的图片。
 
 ## /mmx speech
 
@@ -636,7 +656,7 @@
 
 - 非视频模型显示当前周期已用百分比；视频模型显示「已用 / 剩余（总数）」次数。
 - 当前周期的名称随套餐变化，例如「5小时额度」；每周额度单独显示为「周额度」。
-- 有重置时间的会写「（X小时Y分钟后重置）」；每周额度不限量显示「∞」；不在当前套餐的显示「不在当前套餐中」；有加成的会补一句加成后的剩余百分比。
+- 有重置时间的会写「（X小时Y分钟后重置）」；当前周期或周额度不限量时显示「∞」；不在当前套餐的显示「不在当前套餐中」；有加成的会补一句加成后的剩余百分比。
 - 以 `sk-api-` 开头的账户余额型 Key 没有按模型额度，改为显示可用余额、现金、代金券、信用额度、欠费，以及余额提醒的开关。
 - 查询失败或没有额度信息时，这个 Key 下显示「查询失败或无额度信息」。
 

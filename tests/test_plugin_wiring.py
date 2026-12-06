@@ -95,7 +95,7 @@ class PluginWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(results[0][0], File)
         path = Path(results[0][0].file_)
         self.assertEqual(".vtt", path.suffix)
-        self.assertEqual("WEBVTT\n\n字幕", path.read_text())
+        self.assertEqual("WEBVTT\n\n字幕", path.read_text(encoding="utf-8"))
 
     async def test_invalid_transcription_does_not_call_api_or_tts(self):
         tool = next(t for t in self.registered if t.name == "mmx_speech_transcribe")
@@ -168,21 +168,19 @@ class PluginWiringTests(unittest.IsolatedAsyncioTestCase):
         result = json.loads(await tool.call(None, prompt="scene"))
         self.assertNotIn("file_path", result)
         self.assertEqual("https://example.com/v.mp4", result["video_url"])
-        tool._default_model = "I2V-Fast"
-        fast_err = json.loads(await tool.call(None, prompt="scene"))
+        fast_err = json.loads(await tool.call(None, prompt="scene", model="I2V-Fast"))
         self.assertFalse(fast_err["ok"])
         self.assertIn("firstFrame", fast_err["error"])
         query_tool = next(
             t for t in self.registered if t.name == "mmx_video_task_get"
         )
-        query_tool._default_model = "MiniMax-H3"
         self.plugin._video.get_task = AsyncMock(
             return_value={
                 "status": "succeeded",
-                "content": {"url": "https://example.com/v2.mp4"},
+                "video_url": "https://example.com/v2.mp4",
             }
         )
-        queried = json.loads(await query_tool.call(None, taskId="t1"))
+        queried = json.loads(await query_tool.call(None, taskId="t1", model="MiniMax-H3"))
         self.assertEqual("MiniMax-H3", self.plugin._video.get_task.call_args.kwargs["model"])
         self.assertIn("videoUrl", queried["hint"])
         download_tool = next(

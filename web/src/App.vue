@@ -57,7 +57,7 @@ async function handleEffortChange(e: Event): Promise<void> {
   const nextEffort = (e.target as HTMLSelectElement).value as PluginStatusResponse['thinking_effort'];
   status.value.thinking_effort = nextEffort;
   await bridgePost('config/effort', { thinking_effort: nextEffort }, () => ({ ok: true }));
-  pushToast(`已切换 M3.1 思考强度档位：${nextEffort}`, 'ok');
+  pushToast(`推理档位已切换为 ${nextEffort}`, 'ok');
 }
 
 onMounted(async () => {

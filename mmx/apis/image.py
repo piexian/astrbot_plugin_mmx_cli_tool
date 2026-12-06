@@ -1,32 +1,43 @@
-"""MiniMax 图片生成 API。
-
-双路由：已登录 MiniMax Code（OAuth，经刷新校验）时优先走 Matrix 桌面网关
-（image_synthesize，模型由服务端按桌面端配置选择，当前为 MiniMax-H3-Image，
-支持 resolution 1K/2K/4K）；否则回退开放平台 /v1/image_generation（image-01 系列）。
-显式指定 model、自定义宽高、seed、参考图、response_format=base64、加水印或
-关闭提示词优化等开放平台专属诉求时一律走开放平台；resolution 在此路无法兑现，
-会直接报错而不是静默忽略。路由在提交生图请求前一次性决定，超时或部分成功
-不自动跨路由重试。
-"""
+"""MiniMax 图片生成：Matrix 文生图、开放平台 H3 生成与编辑及 image-01。"""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from types import EllipsisType
 from typing import Any
 
 import httpx
 
 from ..client import MiniMaxClient
-from ..endpoints import h3_image_generations_endpoint, image_endpoint
+from ..endpoints import h3_image_edits_endpoint, h3_image_generations_endpoint, image_endpoint
 from ..errors import ErrorCategory, MiniMaxError
+from ..image_inputs import (
+    ImageInputError,
+    h3_edit_images,
+    h3_size_options,
+    reference_list,
+    subject_image_field,
+)
 from ..matrix import MatrixAPI
+from ..utils import parse_subject_ref, resolve_image, resolve_subject_reference
 
 
 _H3_MODELS = {"MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed"}
+
+
+def _h3_image_suffix(data: bytes) -> str:
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return ".webp"
+    raise ValueError("H3 返回的图片不是可识别的 JPEG、PNG 或 WebP")
 
 
 async def _matrix_disabled() -> bool:
@@ -42,6 +53,9 @@ class ImageAPI:
         matrix: MatrixAPI | None = None,
         matrix_enabled: Callable[[], Awaitable[bool]] | None = None,
         default_model: str = "",
+        *,
+        data_dir: str | None = None,
+        extra_allowed_dirs: list[str] | None = None,
     ) -> None:
         self._client = client
         self._matrix = matrix
@@ -49,6 +63,9 @@ class ImageAPI:
         self._matrix_enabled = matrix_enabled or _matrix_disabled
         # 开放平台回退默认（配置项 default_image_model）
         self._default_model = default_model
+        self._data_dir = data_dir
+        self._extra_dirs = extra_allowed_dirs
+
     async def generate(
         self,
         prompt: str,
@@ -59,43 +76,102 @@ class ImageAPI:
         resolution: str | None = None,
         width: int | None = None,
         height: int | None = None,
+        size: str | None = None,
+        area: str | None = None,
         response_format: str = "url",
         prompt_optimizer: bool = True,
         aigc_watermark: bool = False,
         subject_reference: list[dict[str, Any]] | None = None,
+        subject_ref: str | None = None,
+        reference_images: list[str] | EllipsisType = ...,
         seed: int | None = None,
+        _before_submit: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """生成图片；路由在提交请求前一次性决定，超时或部分成功不跨路由重试。"""
         if not isinstance(prompt, str) or not prompt.strip():
-            raise MiniMaxError(ErrorCategory.GENERAL, "prompt 不能为空")
-        if type(n) is not int or not 1 <= n <= 9:
-            raise MiniMaxError(ErrorCategory.GENERAL, "n 必须为 1-9 的整数")
-        if resolution is not None and resolution not in {"1K", "2K", "4K"}:
-            raise MiniMaxError(ErrorCategory.GENERAL, "resolution 只支持 1K、2K 或 4K")
+            raise ImageInputError("prompt 不能为空")
+        if model is not None and not isinstance(model, str):
+            raise ImageInputError("model 必须为字符串")
+        if aspect_ratio is not None and not isinstance(aspect_ratio, str):
+            raise ImageInputError("aspect_ratio 必须为字符串")
+        if response_format not in ("url", "base64"):
+            raise ImageInputError("response_format 只支持 url 或 base64")
+        if type(prompt_optimizer) is not bool or type(aigc_watermark) is not bool:
+            raise ImageInputError("prompt_optimizer 和 aigc_watermark 必须为布尔值")
+        if seed is not None and type(seed) is not int:
+            raise ImageInputError("seed 必须为整数")
+        if area is not None:
+            if resolution is not None:
+                raise ImageInputError("area 与 resolution 不能同时使用")
+            resolution = area
+        if resolution not in (None, "1K", "2K", "4K"):
+            raise ImageInputError("area/resolution 只支持 1K、2K 或 4K")
+        if (width is None) != (height is None):
+            raise ImageInputError("--width 和 --height 必须同时提供")
+        if width is not None:
+            if type(width) is not int or type(height) is not int:
+                raise ImageInputError("width 和 height 必须为整数")
+        if size is not None and not isinstance(size, str):
+            raise ImageInputError("size 必须为 auto 或 宽x高")
+
+        supplied_refs = (
+            subject_ref is not None,
+            subject_reference is not None,
+            reference_images is not ...,
+        )
+        if sum(supplied_refs) > 1:
+            raise ImageInputError("subject_ref、subject_reference 和 reference_images 不能同时使用")
+        if subject_ref is not None and (
+            not isinstance(subject_ref, str) or not subject_ref.strip()
+        ):
+            raise ImageInputError("subject_ref 必须为非空图片引用")
+        if subject_reference is not None and (
+            not isinstance(subject_reference, list) or not subject_reference
+        ):
+            raise ImageInputError("subject_reference 必须为非空参考图列表")
+        refs = None if reference_images is ... else reference_list(reference_images)
         open_only = (
             bool(model)
             or width is not None
             or height is not None
             or seed is not None
             or subject_reference is not None
+            or subject_ref is not None
+            or refs is not None
+            or size is not None
             or response_format != "url"
             or aigc_watermark
             or not prompt_optimizer
         )
-        if self._matrix is not None and not open_only and await self._matrix_enabled():
+        use_matrix = (
+            not open_only and self._matrix is not None and await self._matrix_enabled()
+        )
+        effective_model = model or self._default_model or None
+        use_h3 = not use_matrix and effective_model in _H3_MODELS
+        max_n = 10 if use_h3 else 9
+        if type(n) is not int or not 1 <= n <= max_n:
+            raise ImageInputError(f"n 必须为 1-{max_n} 的整数")
+        if use_matrix:
+            if _before_submit is not None:
+                _before_submit()
             return await self._generate_matrix(
                 prompt, n=n, aspect_ratio=aspect_ratio, resolution=resolution
             )
-        effective_model = model or self._default_model or None
-        if effective_model in _H3_MODELS:
+        if use_h3:
             if seed is not None:
-                raise MiniMaxError(
-                    ErrorCategory.GENERAL, "seed 仅 image-01 系列模型支持"
-                )
-            if subject_reference is not None:
-                raise MiniMaxError(
-                    ErrorCategory.GENERAL, "参考图（subject_reference）仅 image-01 系列模型支持"
-                )
+                raise ImageInputError("seed 仅 image-01 系列模型支持")
+            if subject_ref is not None:
+                _, image = parse_subject_ref(subject_ref)
+                refs = reference_list([image])
+            elif subject_reference is not None:
+                if len(subject_reference) != 1:
+                    raise ImageInputError("H3 的 subject_reference 仅支持单图，多张请用 reference_images")
+                item = subject_reference[0]
+                key = subject_image_field(item)
+                image = item[key]
+                if isinstance(image, list) and len(image) == 1:
+                    (image,) = image
+                refs = reference_list([image])
             return await self._generate_h3(
                 prompt,
                 model=effective_model,
@@ -104,16 +180,30 @@ class ImageAPI:
                 resolution=resolution,
                 width=width,
                 height=height,
+                size=size,
+                reference_images=refs,
+                before_submit=_before_submit,
                 response_format=response_format,
                 prompt_optimizer=prompt_optimizer,
                 aigc_watermark=aigc_watermark,
             )
+        if refs is not None or size is not None:
+            raise ImageInputError("reference_images 和 size 需要显式指定 H3 图片模型或配置默认 H3 图片模型")
         if resolution is not None:
-            raise MiniMaxError(
-                ErrorCategory.GENERAL,
-                "resolution 需要 MiniMax Code 登录（H3 Image）或默认/指定 H3 模型；"
-                "请去掉 --resolution、/mmx login，或将 default_image_model 设为 MiniMax-H3-Image",
+            raise ImageInputError(
+                "resolution 需要 MiniMax Code 登录（H3 Image）或默认/指定 H3 模型"
             )
+        if width is not None and height is not None:
+            if any(not 512 <= side <= 2048 or side % 8 for side in (width, height)):
+                raise ImageInputError("image-01 宽高须为 512-2048 且为 8 的倍数")
+        if subject_ref is not None:
+            subject_reference = await resolve_subject_reference(
+                subject_ref, data_dir=self._data_dir, extra_allowed_dirs=self._extra_dirs
+            )
+        elif subject_reference is not None:
+            subject_reference = await self._legacy_subjects(subject_reference)
+        if _before_submit is not None:
+            _before_submit()
         return await self._generate_open(
             prompt,
             model=model,
@@ -127,6 +217,25 @@ class ImageAPI:
             subject_reference=subject_reference,
             seed=seed,
         )
+
+    async def _legacy_subjects(self, refs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        resolved = []
+        for ref in refs:
+            key = subject_image_field(ref)
+            value = ref[key]
+            inputs = value if isinstance(value, list) else [value]
+            if not inputs or any(not isinstance(v, str) or not v.strip() for v in inputs):
+                raise ImageInputError("subject_reference 的图片引用不能为空")
+            images = [
+                await resolve_image(
+                    v, data_dir=self._data_dir, extra_allowed_dirs=self._extra_dirs
+                )
+                for v in inputs
+            ]
+            item = {"type": ref.get("type", "character")}
+            item[key] = images if isinstance(value, list) else images[0]
+            resolved.append(item)
+        return resolved
 
     async def _generate_matrix(
         self,
@@ -173,35 +282,47 @@ class ImageAPI:
         resolution: str | None,
         width: int | None,
         height: int | None,
+        size: str | None,
+        reference_images: list[str] | None,
+        before_submit: Callable[[], None] | None,
         response_format: str,
         prompt_optimizer: bool,
         aigc_watermark: bool,
     ) -> dict[str, Any]:
-        """开放平台 H3 文生图（/v1/images/generations），超时 600s 对齐服务端上限。"""
-        if not prompt_optimizer and not (width and height) and not aspect_ratio:
-            raise MiniMaxError(
-                ErrorCategory.GENERAL,
-                "H3 关闭提示词优化时必须同时指定 --aspect-ratio 或 --width/--height",
-            )
+        """开放平台 H3 文生图或参考图编辑，两者共用响应格式。"""
+        if len(prompt.strip()) > 32_000:
+            raise ImageInputError("H3 prompt 最长为 32000 个字符（不含首尾空白）")
+        if reference_images is not None and not prompt_optimizer:
+            raise ImageInputError("H3 编辑不支持关闭提示词优化（prompt_optimizer）")
+        dimensions = h3_size_options(
+            size, width, height, aspect_ratio, resolution,
+            n=n,
+            response_format=response_format,
+            prompt_optimizer=prompt_optimizer,
+        )
         body: dict[str, Any] = {
             "model": model,
             "prompt": prompt,
             "n": n,
             "response_format": "b64_json" if response_format == "base64" else "url",
+            **dimensions,
         }
         if not prompt_optimizer:
             body["disable_prompt_enhanced"] = True
         if aigc_watermark:
             body["aigc_watermark"] = True
-        if width and height:
-            body["size"] = f"{width}x{height}"
-        elif aspect_ratio:
-            body["aspect_ratio"] = aspect_ratio
-        if resolution:
-            body["area"] = resolution
+        if reference_images is None:
+            endpoint = h3_image_generations_endpoint
+        else:
+            endpoint = h3_image_edits_endpoint
+            body["images"] = await h3_edit_images(
+                body, reference_images, self._data_dir, self._extra_dirs
+            )
+        if before_submit is not None:
+            before_submit()
         payload = await self._client.request_json(
             "POST",
-            h3_image_generations_endpoint(self._client.base_url),
+            endpoint(self._client.base_url),
             body=body,
             model=model,
             timeout=600,
@@ -296,21 +417,21 @@ class ImageAPI:
 
         token = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
 
-        for i, url in enumerate(urls):
-            filename = f"{prefix}_{token}_{i}.png"
-            filepath = out / filename
-            async with httpx.AsyncClient() as cl:
-                r = await cl.get(url)
-                r.raise_for_status()
-                await asyncio.to_thread(filepath.write_bytes, r.content)
-            saved.append(str(filepath))
+        is_h3 = (response.get("meta") or {}).get("model") in _H3_MODELS
 
-        import base64
+        async def store_image(content: bytes) -> None:
+            suffix = _h3_image_suffix(content) if is_h3 else ".png"
+            path = out / f"{prefix}_{token}_{len(saved)}{suffix}"
+            await asyncio.to_thread(path.write_bytes, content)
+            saved.append(str(path))
 
-        for i, b64 in enumerate(base64_images):
-            filename = f"{prefix}_{token}_{i + len(urls)}.png"
-            filepath = out / filename
-            await asyncio.to_thread(filepath.write_bytes, base64.b64decode(b64))
-            saved.append(str(filepath))
+        for url in urls:
+            async with httpx.AsyncClient() as client:
+                res = await client.get(url)
+                res.raise_for_status()
+                await store_image(res.content)
+
+        for encoded in base64_images:
+            await store_image(base64.b64decode(encoded))
 
         return saved

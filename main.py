@@ -58,6 +58,7 @@ from .mmx.quota_usage import (
     format_quota_reset_time,
     format_quota_usage,
     is_video_quota_model,
+    normalize_model_quota,
     normalize_quota_models,
     quota_window_label,
 )
@@ -65,7 +66,6 @@ from .mmx.utils import (
     get_shared_temp_dir,
     resolve_existing_data_path,
     resolve_image,
-    resolve_subject_reference,
 )
 from .tools import (
     GenerateImageTool,
@@ -162,6 +162,15 @@ def _format_quota_window(label: str, window: dict, *, is_video: bool = False) ->
     return text
 
 
+def _format_model_quota_windows(model: dict) -> tuple[str, str]:
+    current, weekly = model["current"], model["weekly"]
+    is_video = is_video_quota_model(model["model"])
+    return (
+        _format_quota_window(quota_window_label(current), current, is_video=is_video),
+        _format_quota_window("周额度", weekly, is_video=is_video),
+    )
+
+
 def _format_account_balance(result: dict) -> list[str]:
     """格式化账户余额（sk-api- Key 的 query_balance 响应，对齐 mmx-cli 展示）。"""
     fields = [
@@ -212,13 +221,6 @@ class Main(star.Star):
         self._video_poll_interval = int(config.get("video_poll_interval", 5))
         self._video_timeout = int(config.get("video_timeout", 600))
         self._default_image_model = str(config.get("default_image_model", "")).strip()
-        self._default_video_model = str(config.get("default_video_model", "")).strip()
-        self._default_video_sef_model = str(
-            config.get("default_video_sef_model", "")
-        ).strip()
-        self._default_video_subject_model = str(
-            config.get("default_video_subject_model", "")
-        ).strip()
         self._default_speech_model = str(config.get("default_speech_model", "")).strip()
         self._default_speech_voice = str(config.get("default_speech_voice", "")).strip()
 
@@ -316,8 +318,15 @@ class Main(star.Star):
             self._matrix,
             self._oauth_available,
             self._default_image_model,
+            data_dir=str(self._plugin_data_dir),
+            extra_allowed_dirs=self._extra_dirs,
         )
-        self._video = VideoAPI(self._client)
+        self._video = VideoAPI(
+            self._client,
+            default_model=str(config.get("default_video_model", "")).strip(),
+            default_sef_model=str(config.get("default_video_sef_model", "")).strip(),
+            default_subject_model=str(config.get("default_video_subject_model", "")).strip(),
+        )
         self._search = SearchAPI(self._client)
         self._vision = VisionAPI(self._client)
         self._quota = QuotaAPI(self._client)
@@ -347,22 +356,17 @@ class Main(star.Star):
         self._tools = [
             GenerateImageTool(
                 self._image,
-                _data_dir,
                 cache_dir=_cache_dir,
-                extra_allowed_dirs=_extra_dirs,
             ),
             GenerateVideoTool(
                 self._video,
                 self._video_poll_interval,
                 self._video_timeout,
-                self._default_video_model,
-                self._default_video_sef_model,
-                self._default_video_subject_model,
-                _data_dir,
+                data_dir=_data_dir,
                 cache_dir=_cache_dir,
                 extra_allowed_dirs=_extra_dirs,
             ),
-            QueryVideoTaskTool(self._video, self._default_video_model),
+            QueryVideoTaskTool(self._video),
             DownloadVideoTool(self._video, _data_dir, cache_dir=_cache_dir),
             WebSearchTool(self._search),
             DescribeImageTool(self._vision, _data_dir, extra_allowed_dirs=_extra_dirs),
@@ -781,9 +785,8 @@ class Main(star.Star):
             from .mmx.llm_provider import (
                 API_BASE_PLACEHOLDER,
                 API_KEY_NOTICE,
-                DEFAULT_CONTEXT_TOKENS,
-                DEFAULT_MODELS,
                 MANAGED_BY,
+                MODEL_CONTEXT_TOKENS,
                 PROVIDER_SOURCE_ID,
                 PROVIDER_TYPE,
             )
@@ -850,7 +853,7 @@ class Main(star.Star):
             )
 
         providers = config.setdefault("provider", [])
-        for model in DEFAULT_MODELS:
+        for model, context_tokens in MODEL_CONTEXT_TOKENS.items():
             entry_id = f"{PROVIDER_SOURCE_ID}/{model}"
             if any(isinstance(p, dict) and p.get("id") == entry_id for p in providers):
                 continue
@@ -862,7 +865,7 @@ class Main(star.Star):
                     "model": model,
                     "modalities": ["text", "tool_use"],
                     "custom_extra_body": {},
-                    "max_context_tokens": DEFAULT_CONTEXT_TOKENS,
+                    "max_context_tokens": context_tokens,
                 }
             )
             dirty = True
@@ -1291,11 +1294,18 @@ class Main(star.Star):
             models = remains.get("model_remains")
             if isinstance(models, list) and models:
                 for model in models[:5]:
-                    if isinstance(model, dict):
-                        lines.append(
-                            f"- 套餐 {model.get('model_name', '?')}："
-                            f"剩余 {model.get('usage_count', '?')} 次"
-                        )
+                    if not isinstance(model, dict):
+                        continue
+                    normalized = normalize_model_quota(model)
+                    windows = (normalized["current"], normalized["weekly"])
+                    if any(
+                        window["unavailable"] or window["remaining_percent"] is not None
+                        for window in windows
+                    ):
+                        usage = "；".join(_format_model_quota_windows(normalized))
+                    else:
+                        usage = f"剩余 {model.get('usage_count', '?')} 次"
+                    lines.append(f"- 套餐 {model.get('model_name', '?')}：{usage}")
             else:
                 lines.append("套餐余量：暂无数据")
         except MiniMaxError as e:
@@ -1656,50 +1666,29 @@ class Main(star.Star):
 
     @mmx_group.command("image")
     async def mmx_image(self, event: AstrMessageEvent, *, prompt: str = ""):
-        """生成图片。用法: /mmx image <描述> [--aspect-ratio 16:9] [--resolution 2K] [--seed 42]"""
+        """生成图片；H3 编辑可重复传 --reference-image <图片>。"""
         raw_args = _command_tail(event, prompt)
         try:
             args = parse_image_command(raw_args)
         except DirectCommandError as e:
             yield event.plain_result(str(e))
             return
-        if not raw_args:
-            yield event.plain_result(
-                "用法: /mmx image <描述> [--aspect-ratio 16:9] [--resolution 2K] [--seed 42]\n"
-                "例如: /mmx image a cute cat --aigc-watermark"
-            )
-            return
         try:
-            messages = event.get_messages()
             subject_ref_value = args.subject_ref
-            subject_ref_trusted = False
             if subject_ref_value == "":
                 subject_refs, _ = await extract_image_inputs(
-                    messages,
+                    event.get_messages(),
                     image_type=Comp.Image,
                     reply_type=Comp.Reply,
                     event=event,
                     limit=1,
                 )
                 subject_ref_value = subject_refs[0] if subject_refs else None
-                subject_ref_trusted = bool(subject_ref_value)
                 if not subject_ref_value:
                     yield event.plain_result(
                         "请为 --subject-ref 提供图片 URL 或插件数据目录内路径，或附带/引用一张图片后重试。"
                     )
                     return
-            subject_reference = (
-                await resolve_subject_reference(
-                    subject_ref_value,
-                    data_dir=None
-                    if subject_ref_trusted
-                    else str(self._plugin_data_dir),
-                    allow_trusted_local_path=subject_ref_trusted,
-                    extra_allowed_dirs=self._extra_dirs,
-                )
-                if subject_ref_value
-                else None
-            )
             result = await self._image.generate(
                 prompt=args.prompt,
                 model=args.model or None,
@@ -1711,7 +1700,10 @@ class Main(star.Star):
                 response_format=args.response_format,
                 prompt_optimizer=args.prompt_optimizer,
                 aigc_watermark=args.aigc_watermark,
-                subject_reference=subject_reference,
+                size=args.size,
+                area=args.area,
+                subject_ref=subject_ref_value,
+                reference_images=args.reference_images,
                 seed=args.seed,
             )
         except MiniMaxError as e:
@@ -1818,9 +1810,9 @@ class Main(star.Star):
                     "--subject-image 不能与 --first-frame/--last-frame 同时使用"
                 )
                 return
-            if last_frame_ref and not first_frame_ref:
-                yield event.plain_result("--last-frame 需要同时提供 --first-frame")
-                return
+            selected_model, _ = self._video.resolve_generation_model(
+                args.model, first_frame_ref, last_frame_ref, subject_image_ref
+            )
             first_frame = (
                 await resolve_image(
                     first_frame_ref,
@@ -1862,49 +1854,26 @@ class Main(star.Star):
                 if subject_image_ref
                 else None
             )
-            selected_model = (
-                args.model
-                or (
-                    self._default_video_sef_model
-                    if first_frame and last_frame
-                    else self._default_video_subject_model
-                    if subject_reference
-                    else self._default_video_model
-                )
-                or None
+            result = await self._video.generate(
+                prompt=args.prompt,
+                model=selected_model,
+                first_frame_image=first_frame,
+                last_frame_image=last_frame,
+                subject_reference=subject_reference,
+                duration=args.duration,
+                ratio=args.ratio,
+                resolution=args.resolution,
+                callback_url=args.callback_url,
             )
-            is_v2_cmd = selected_model == "MiniMax-H3"
-            if is_v2_cmd and subject_reference:
-                yield event.plain_result(
-                    "MiniMax-H3 不支持角色一致性（S2V）。请改用参考图片，或移除 --subject-image。"
-                )
-                return
-            if is_v2_cmd:
-                result = await self._video.generate(
-                    prompt=args.prompt,
-                    model=selected_model,
-                    first_frame_image=first_frame,
-                    last_frame_image=last_frame,
-                    duration=args.duration,
-                    ratio=args.ratio,
-                    callback_url=args.callback_url,
-                )
-            else:
-                result = await self._video.generate(
-                    prompt=args.prompt,
-                    model=selected_model,
-                    first_frame_image=first_frame,
-                    last_frame_image=last_frame,
-                    subject_reference=subject_reference,
-                    callback_url=args.callback_url,
-                )
             task_id = result.get("task_id", "")
             if not task_id:
                 yield event.plain_result("视频任务提交失败：未返回任务 ID。")
                 return
+            model_label = selected_model or '""'
+            task_info = f"task_id={task_id}，model={model_label}"
             if args.no_wait:
                 yield event.plain_result(
-                    f"视频任务已提交。task_id={task_id}，可稍后查询生成结果。"
+                    f"视频任务已提交。{task_info}，可稍后查询生成结果。"
                 )
                 return
 
@@ -1943,7 +1912,7 @@ class Main(star.Star):
                         )
             except TimeoutError:
                 yield event.plain_result(
-                    f"⏰ 视频生成超时。task_id={task_id}，请前往 MiniMax 控制台查看。"
+                    f"⏰ 视频生成超时。{task_info}，请前往 MiniMax 控制台查看。"
                 )
         except MiniMaxError as e:
             yield event.plain_result(friendly_message(e))
@@ -2143,14 +2112,8 @@ class Main(star.Star):
                 lines.append("查询失败或无额度信息。")
             else:
                 for m in model_remains:
-                    is_video = is_video_quota_model(m["model"])
                     lines.append(f"- {m['model']}")
-                    lines.append(
-                        f"  {_format_quota_window(quota_window_label(m['current']), m['current'], is_video=is_video)}"
-                    )
-                    lines.append(
-                        f"  {_format_quota_window('周额度', m['weekly'], is_video=is_video)}"
-                    )
+                    lines.extend(f"  {text}" for text in _format_model_quota_windows(m))
         if paged_multi_key:
             total_pages = max(1, (len(all_keys) + page_size - 1) // page_size)
             if page < total_pages:

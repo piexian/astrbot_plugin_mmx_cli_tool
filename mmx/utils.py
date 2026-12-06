@@ -6,11 +6,13 @@ import asyncio
 import base64
 import mimetypes
 import os
+import re
 import shlex
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 
 def get_shared_temp_dir() -> str:
@@ -119,10 +121,9 @@ def _strip_file_scheme(path: str) -> str:
     value = str(path).strip()
     if value.startswith("file://"):
         parsed = urlparse(value)
-        local_path = unquote(parsed.path)
         if parsed.netloc and parsed.netloc != "localhost":
-            return f"//{parsed.netloc}{local_path}"
-        return local_path
+            return f"//{parsed.netloc}{unquote(parsed.path)}"
+        return url2pathname(parsed.path)
     return value
 
 
@@ -179,9 +180,7 @@ async def resolve_subject_reference(
     extra_allowed_dirs: Iterable[str] | None = None,
 ) -> list[dict[str, str]]:
     """Build MiniMax subject_reference from mmx-cli-style subject-ref input."""
-    params = _parse_subject_ref_params(subject_ref)
-    ref_type = params.get("type") or "character"
-    image = params.get("image") or subject_ref
+    ref_type, image = parse_subject_ref(subject_ref)
     item: dict[str, str] = {"type": ref_type}
     if is_url(image):
         item["image_url"] = image
@@ -195,10 +194,13 @@ async def resolve_subject_reference(
     return [item]
 
 
-def _parse_subject_ref_params(value: str) -> dict[str, str]:
-    params: dict[str, str] = {}
-    for part in value.split(","):
+def parse_subject_ref(value: str) -> tuple[str, str]:
+    """解析角色类型和图片引用，保留 data URI 与 URL 中的逗号。"""
+    if not re.match(r"\s*(?:type|image)=", value):
+        return "character", value
+    params = {}
+    for part in re.split(r",(?=\s*(?:type|image)=)", value):
         key, sep, raw = part.partition("=")
         if sep:
             params[key.strip()] = raw.strip()
-    return params
+    return params.get("type") or "character", params.get("image", value)

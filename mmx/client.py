@@ -16,6 +16,12 @@ from .errors import ErrorCategory, MiniMaxError, classify_error
 from .endpoints import REGIONS
 
 
+_REGION_BY_HOST = {
+    **{httpx.URL(base).host: region for region, base in REGIONS.items()},
+    "api.minimax.cn": "cn",
+}
+
+
 class MiniMaxClient:
     """MiniMax API 共享异步 HTTP 客户端。"""
 
@@ -35,6 +41,7 @@ class MiniMaxClient:
         self._api_key = api_key
         self._key_getter = key_getter
         self._pool_error_handler = pool_error_handler
+        self._configured_region = region if region in REGIONS else "cn"
         self._base_url = (base_url or REGIONS.get(region, REGIONS["cn"])).rstrip("/")
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout),
@@ -51,6 +58,11 @@ class MiniMaxClient:
     def base_url(self) -> str:
         """当前 API 基础地址。"""
         return self._base_url
+
+    @property
+    def open_platform_region(self) -> str:
+        """官方地址按当前主机判断区域，自定义代理使用配置区域。"""
+        return _REGION_BY_HOST.get(httpx.URL(self._base_url).host, self._configured_region)
 
     @property
     def api_key(self) -> str | None:

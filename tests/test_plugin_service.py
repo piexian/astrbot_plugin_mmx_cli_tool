@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from support import plugin_modules
+from test_keypool import swap_transport
 
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -254,7 +255,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             lambda: self.service.generate_image("cat", width=513, height=512),
             lambda: self.service.generate_image("cat", endpoint="/arbitrary"),
             lambda: self.service.generate_video(
-                "cat", last_frame_image="https://example.com/x"
+                "cat", model="MiniMax-Hailuo-02", last_frame_image="https://example.com/x"
             ),
             lambda: self.service.generate_video(
                 "cat", model="MiniMax-H3", subject_image="https://example.com/x"
@@ -328,6 +329,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_multi_key_state_queries_do_not_rotate(self):
         other = self.main.Main(self.context, {"api_key": ["fake-one", "fake-two"]})
         self.addAsyncCleanup(other.terminate)
+        await swap_transport(
+            other._client, httpx.Response(200, json={"model_remains": []})
+        )
         await other.initialize()
         svc = other.get_service()
 
@@ -428,8 +432,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         tool = next(t for t in self.tools if t.name == "mmx_generate_video")
         for tool_options, sdk_options in (
             (
-                {"lastFrame": "https://example.com/x"},
-                {"last_frame_image": "https://example.com/x"},
+                {"model": "MiniMax-Hailuo-02", "lastFrame": "https://example.com/x"},
+                {"model": "MiniMax-Hailuo-02", "last_frame_image": "https://example.com/x"},
             ),
             (
                 {

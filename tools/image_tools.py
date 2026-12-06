@@ -11,9 +11,8 @@ from astrbot.core.agent.tool import ToolExecResult
 from astrbot.core.astr_agent_context import AstrAgentContext
 
 from ..mmx.apis.image import ImageAPI
-from ..mmx.utils import resolve_subject_reference
 from .result import tool_result
-from .schema import boolean_param, integer_param, object_parameters, string_param
+from .schema import array_param, boolean_param, integer_param, object_parameters, string_param
 
 
 @dataclass
@@ -23,14 +22,12 @@ class GenerateImageTool(FunctionTool):
     def __init__(
         self,
         api: ImageAPI,
-        data_dir: str = ".",
-        cache_dir: str | None = None,
-        extra_allowed_dirs: list[str] | None = None,
+        cache_dir: str = ".",
     ):
         super().__init__(
             name="mmx_generate_image",
             description=(
-                "Generate images using MiniMax AI. Provide a detailed prompt describing the image you want. "
+                "Generate images from text, or edit ordered reference images with an open-platform H3 model. "
                 "Generated images are downloaded to the local AstrBot temp directory; the result includes "
                 "file_paths (local paths) and image_urls (remote URLs). Always send images via the local "
                 "file_paths — do not pass the remote image_urls to sending tools."
@@ -41,44 +38,48 @@ class GenerateImageTool(FunctionTool):
                         "Detailed image description in English or Chinese"
                     ),
                     "aspectRatio": string_param(
-                        "Image aspect ratio, e.g. '1:1', '16:9', '9:16', '4:3'. Ignored if width and height are both set."
+                        "Aspect ratio, e.g. 16:9. Open H3 also accepts auto; do not combine its explicit dimensions with an aspect ratio."
                     ),
                     "resolution": string_param(
-                        "Output resolution '1K', '2K' or '4K' (MiniMax Code login route, H3 Image). Omit to let the server default apply; it maps to the H3 area parameter on both H3 routes; the request fails if it lands on image-01."
+                        "1K, 2K or 4K on Matrix or open H3. Do not combine with explicit dimensions."
                     ),
-                    "n": integer_param("Number of images to generate (1-9, default 1)"),
+                    "area": string_param("Alias for resolution; provide only one."),
+                    "size": string_param("Open H3: auto or WIDTHxHEIGHT, e.g. 2720x1536. Do not combine with width/height."),
+                    "n": integer_param("Image count: open H3 1-10; Matrix and image-01 1-9."),
                     "seed": integer_param(
-                        "Random seed for reproducible generation (same seed + parameters = reproducible output)"
+                        "Random seed for image-01 only."
                     ),
                     "width": integer_param(
-                        "Custom width in pixels (512-2048, multiple of 8). Only for image-01. Overrides aspectRatio."
+                        "Set both width and height. Open H3: 655360-20000000 pixels, ratio 1:3 to 3:1. Image-01: 512-2048, multiple of 8."
                     ),
                     "height": integer_param(
-                        "Custom height in pixels (512-2048, multiple of 8). Only for image-01. Overrides aspectRatio."
+                        "Custom height in pixels; see width for model limits."
                     ),
                     "promptOptimizer": boolean_param(
-                        "Automatically optimize the prompt for better results (default: true). Setting false requires the open-platform route (image-01)."
+                        "Default true. H3 edits require true. H3 text-to-image with false needs explicit dimensions or a non-auto aspectRatio."
                     ),
                     "aigcWatermark": boolean_param(
-                        "Embed AI-generated content watermark in the output image. Requires the open-platform route (image-01)."
+                        "Embed a visible watermark (open-platform route)."
                     ),
                     "responseFormat": string_param(
                         "Response format: url (default) or base64."
                     ),
                     "model": string_param(
-                        "Model override. image-01/image-01-live use the legacy endpoint; MiniMax-H3-Image/MiniMax-H3-Image-Highspeed use /v1/images/generations (H3, supports resolution). Omit to use plugin routing: MiniMax Code login generates with H3 Image (Matrix gateway), API-key mode uses the configured default_image_model."
+                        "Explicit models use the open platform. Omit for Matrix text-to-image when available, otherwise default_image_model. H3 edits require MiniMax-H3-Image or MiniMax-H3-Image-Highspeed, explicitly or as the configured default."
                     ),
                     "subjectRef": string_param(
-                        "Subject reference for character consistency. Format: image URL/plugin-data or AstrBot temp path, or type=character,image=path-or-url."
+                        "Image-01 character reference or H3 single-image edit. Accepts an image or type=character,image=...; conflicts with referenceImages."
+                    ),
+                    "referenceImages": array_param(
+                        "H3 edit: 1-16 image references in Picture order. Omit for generation; empty is invalid.",
+                        string_param("HTTP(S) URL, image data URI, mm_file:// ID or allowed local image path"),
                     ),
                 },
                 required=["prompt"],
             ),
         )
         self._api = api
-        self._data_dir = data_dir
-        self._cache_dir = cache_dir or data_dir
-        self._extra_allowed_dirs = extra_allowed_dirs
+        self._cache_dir = cache_dir
 
     async def call(
         self, context: ContextWrapper[AstrAgentContext], **kwargs
@@ -97,30 +98,25 @@ class GenerateImageTool(FunctionTool):
                 )
             )
 
-        aspect_ratio = kwargs.get("aspectRatio")
-
-        subject_reference = None
-        subject_ref = kwargs.get("subjectRef")
-        if subject_ref:
-            subject_reference = await resolve_subject_reference(
-                subject_ref,
-                data_dir=self._data_dir,
-                extra_allowed_dirs=self._extra_allowed_dirs,
-            )
-
         try:
+            unknown = kwargs.keys() - self.parameters["properties"].keys()
+            if unknown:
+                raise ValueError(f"不支持的图片参数: {', '.join(sorted(unknown))}")
             result = await self._api.generate(
                 prompt=prompt,
-                model=kwargs.get("model") or None,
+                model=kwargs.get("model"),
                 n=kwargs.get("n", 1),
-                aspect_ratio=aspect_ratio,
+                aspect_ratio=kwargs.get("aspectRatio"),
+                area=kwargs.get("area"),
+                size=kwargs.get("size"),
                 resolution=kwargs.get("resolution"),
                 width=kwargs.get("width"),
                 height=kwargs.get("height"),
                 prompt_optimizer=kwargs.get("promptOptimizer", True),
                 aigc_watermark=kwargs.get("aigcWatermark", False),
                 response_format=kwargs.get("responseFormat", "url"),
-                subject_reference=subject_reference,
+                subject_ref=kwargs.get("subjectRef"),
+                reference_images=kwargs.get("referenceImages", ...),
                 seed=kwargs.get("seed"),
             )
         except Exception as e:
@@ -139,8 +135,11 @@ class GenerateImageTool(FunctionTool):
             "ok": True,
             "image_urls": image_urls,
             "task_id": task_id,
-            "count": len(image_urls),
+            "count": len(image_urls) + len(data.get("image_base64", [])),
         }
+        failures = result.get("meta", {}).get("failed_items")
+        if failures:
+            resp["failed_items"] = failures
         # 复用 /mmx image 指令的落地逻辑：先下载到 AstrBot 临时目录，失败才回退远程链接
         try:
             saved = await self._api.save(
