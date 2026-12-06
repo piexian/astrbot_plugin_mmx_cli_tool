@@ -334,7 +334,9 @@ LLM 工具的 JSON 形态：
 - `mmx/llm_provider.py::register_provider_adapter_type` 在 `Main.initialize` 中把 `minimax_code` 注册进 AstrBot 适配器表（幂等）；`terminate` 时移除。WebUI「新增供应商」的类型列表里始终可以选择它，界面显示的名称就是 `minimax_code`（见 `docs/images/add-provider-minimax-code.png`）。
 - `MiniMaxCodeProvider` 继承 AstrBot 的 `ProviderAnthropic`，用 Claude Messages 协议直连 `agent.minimax.cn` / `agent.minimax.io` 的 `/mavis/api/v1/llm`。
 - 提供商源里的 API Base URL 与 API Key 只是占位提醒（`API_BASE_PLACEHOLDER`、`API_KEY_NOTICE`），实际令牌由插件注入；令牌到期或遇到 401 时自动刷新并重试（第 4 节）。
-- 「获取模型列表」调用 `get_models`：从公开目录 `/mavis/api/v1/models` 拉取（无需登录，超时 10 秒），结果在模块级缓存 300 秒并按区域区分，失败回退 `DEFAULT_MODELS`（`MiniMax-M3.1-Flash`、`MiniMax-M3`）。插件写入的默认模型条目，`max_context_tokens` 为 `DEFAULT_CONTEXT_TOKENS`（512000）。
+- 「获取模型列表」和首次 M4 请求共用当前地区的公开目录 `/mavis/api/v1/models`，按 `ttlSeconds` 缓存。目录不可用时，插件缓存地区快照 300 秒。其他模型的对话不拉目录。
+- 在线列表保留目录排序；离线列表包含 M3.1-Flash、M3 和 M4。M3.1-Flash 仍是插件默认模型，两个 M3 模型按 512000 注册。M4 按 400000 注册，目录另有 1000000 可选。
+- 普通和流式请求都按实际模型选择策略。M4 省略 `thinking`，在 `output_config` 中只设置 `effort`。显式档位按目录的 `effort_options` 校验；未指定时读取工作台设置。`default` 跟随 `default_effort`，离线快照为国内站 `default`、国际站 `max`。
 - 区域：请求区域只跟随 `/mmx login` 的登录区域，提供商源配置里不再需要 `region`（旧配置里的该字段被忽略，未登录时兜底国内站）。实现是出站请求的 httpx 事件钩子 `_rewrite_outgoing_headers`：按当前登录区域改写目标主机，路径和查询不变，所以切换区域无需重载。
 
 提供商源与自动创建开关 `auto_create_provider_source`，状态由 `Main._ensure_provider_source` 判定，存于 `Main._provider_source_state`：
@@ -466,7 +468,7 @@ LLM 工具的 JSON 形态：
 
 - 「团队方案（Team Plan）」看板始终是前端演示数据，本插件没有对应的后端接口。
 - 离线预览（页面未连上后端）时才会出现的演示内容：终端示例日志与「+ 模拟实时事件」、画布「+ 新建规格便签」按钮、媒体实验室的示例搜图结果、溯源来源和音轨。
-- 顶部状态栏的推理强度档位由 `config/effort` 路由写入配置项 `thinking_effort`（取值限于 `EFFORT_LEVELS`）。它只是偏好记录，不参与本插件发给 MiniMax 的任何请求。
+- 顶部状态栏通过 `config/effort` 保存 `thinking_effort`。M4 和 M3.1-Flash 在下一次请求读取该档位，M3 不使用它。
 
 ## 11. 安全设计
 
@@ -520,6 +522,7 @@ CI（`.github/workflows/tests.yml`）：
 - `tests/test_llm_provider.py::provider_stubs`：补齐 `astrbot.core.provider.*` 与 `anthropic` 的桩并重新导入 `mmx.llm_provider`；`make_fake_context()` 返回带供应商管理器桩的 `(context, config, manager)`。涉及登录、提供商源、对话供应商的测试需要它们（`tests/test_login_api_key.py` 同时用了两者）。
 - HTTP 用 `httpx.MockTransport`，常见写法是 `client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))`。`ImageAPI.save`、`VideoAPI.download`、`SpeechAPI.save`、`VisionAPI` 取 URL 图片会自己创建 `httpx.AsyncClient`，测试里必须打补丁。
 - `tests/native_discovery.py`：可选的真实宿主契约测试，用真实的 `Context.get_registered_star` 与 `StarMetadata` 检查原生发现和生命周期。文件名不匹配 `test*.py`，`discover` 不会收集它，也不在仅依赖 httpx 的 CI 里；在装有 AstrBot 的环境用 `python -m unittest discover -s tests -p native_discovery.py -v` 运行。
+- 在装有 AstrBot 的环境运行 `python -B -m unittest discover -s tests -p native_llm_payload.py`，可用本地 HTTP 传输层检查模型覆盖、切区和最终出站 JSON，无需登录。
 
 给新指令或工具写测试：
 

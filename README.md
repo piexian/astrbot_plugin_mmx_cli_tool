@@ -160,12 +160,12 @@ AI 在对话中可以自动调用下面 17 个工具。
 
 提供商源二选一（提供商源就是 AstrBot「模型供应商」页里的一个供应商配置）：
 
-- **自动（默认）**：`auto_create_provider_source` 开启时，插件创建 `mmx_minimax_code`，附带 `MiniMax-M3.1-Flash`、`MiniMax-M3` 两个模型。
+- **自动（默认）**：`auto_create_provider_source` 开启时，插件创建 `mmx_minimax_code`，附带 `MiniMax-M3.1-Flash`（默认）、`MiniMax-M3` 和 `MiniMax-M4`。升级时只补缺少的模型，保留已有配置。
 - **手动**：关闭该开关，自己在 WebUI 里添加：进入「模型供应商」页，点右上角「新增供应商」，在弹出的「新建模型提供商」窗口里选择 `minimax_code`（列表的最后一项），再添加模型。
 
 ![在「新建模型提供商」窗口里选择 minimax_code](docs/images/add-provider-minimax-code.png)
 
-源里的 API Base URL 和 API Key 是占位符，无需填写。「获取模型列表」可拉取云端模型目录，上下文窗口默认 512K。若 `mmx_minimax_code` 已被其他类型的源占用，插件不会覆盖，会在工作台提示并改为运行时注册。
+源里的 API Base URL 和 API Key 是占位符，无需填写。「获取模型列表」优先按公开目录的顺序显示；离线时也能列出 M4。M4 注册时的上下文窗口为 400000，公开目录另有 1000000 可选；两个 M3 模型仍默认 512000。若 `mmx_minimax_code` 已被其他类型的源占用，插件不会覆盖，会在工作台提示并改为运行时注册。
 
 > [!WARNING]
 > 卸载插件前，请先删除所有 MiniMax Code 类型的提供商源及其模型，否则 AstrBot 重启时会报找不到 `minimax_code` 适配器。
@@ -186,7 +186,7 @@ AI 在对话中可以自动调用下面 17 个工具。
 
 | 面板 | 能做什么 |
 |------|----------|
-| 顶部状态栏 | 看当前区域、凭据、模型，并选择推理强度档位（对 MiniMax-M3.1-Flash 生效，保存到配置项 `thinking_effort`） |
+| 顶部状态栏 | 查看区域、凭据和模型，设置 M4 和 M3.1-Flash 的推理强度（`thinking_effort`） |
 | 额度侧栏 | 查看额度和账户余额，多个 Key 会合并统计 |
 | 扫码登录 | 在页面里登录账号，效果和 `/mmx login` 一样，两边共用同一份登录状态 |
 | 无限画布 | 在画布上摆放图片并做批注，批注会交给视觉理解模型分析 |
@@ -211,7 +211,7 @@ AI 在对话中可以自动调用下面 17 个工具。
 | `timeout` | 整数 | `300` | 请求超时（秒），经常超时可以调大 |
 | `auto_create_provider_source` | 布尔 | `true` | 是否自动创建 MiniMax Code 提供商源；想手动添加就关掉 |
 | `auto_signin` | 布尔 | `false` | 想每天自动签到就打开，需先登录 |
-| `thinking_effort` | 字符串 | `default` | 工作台里的推理强度档位，可选 `default`、`low`、`medium`、`high`、`xhigh`、`max`，对 MiniMax-M3.1-Flash 实际生效（发送 `output_config.effort`）；MiniMax-M3 只有思考开/关，不受档位影响，见「MiniMax Code 对话与签到」 |
+| `thinking_effort` | 字符串 | `default` | M4 和 M3.1-Flash 可选 `default`、`low`、`medium`、`high`、`xhigh`、`max`。M4 始终开启推理：`default` 跟随地区目录的推荐档位，离线时国内站使用 `default`、国际站使用 `max`。M3 只有思考开关。 |
 | `allow_astrbot_temp_dir` | 布尔 | `true` | 是否允许读取 AstrBot 临时目录；想更安全就关掉，代价见下面的「安全说明」 |
 | `video_poll_interval` | 整数 | `5` | 生成视频时查进度的间隔（秒） |
 | `video_timeout` | 整数 | `600` | 等待视频生成的最长时间（秒）；超时后只是不再等，视频仍在后台生成，会告诉你任务编号 |

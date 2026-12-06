@@ -11,6 +11,7 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from copy import copy
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -18,6 +19,7 @@ from astrbot.api import logger
 from astrbot.core.provider.entities import ProviderMeta, ProviderType
 from astrbot.core.provider.sources.anthropic_source import ProviderAnthropic
 
+from . import model_catalog
 from .endpoints import MATRIX_BASES
 from .errors import ErrorCategory, MiniMaxError
 
@@ -27,23 +29,24 @@ PROVIDER_ID = "mmx_minimax_code"
 PROVIDER_TYPE = "minimax_code"
 PROVIDER_SOURCE_ID = "mmx_minimax_code"
 MANAGED_BY = "astrbot_plugin_mmx_cli_tool"
-#: 默认注册的模型（用户可在 WebUI 源下继续添加自定义模型）
-DEFAULT_MODELS = ["MiniMax-M3.1-Flash", "MiniMax-M3"]
-#: 官方客户端 MiniMax-M3 上下文窗口（解包实测 1M）
-#: 云端目录默认上下文窗口（512K；官方客户端提供 1M 可选档）
-DEFAULT_CONTEXT_TOKENS = 512000
+#: 注册顺序保留既有默认模型；在线列表使用公开目录自己的排序。
+DEFAULT_CONTEXT_TOKENS = 512_000
+MODEL_CONTEXT_TOKENS = {
+    "MiniMax-M3.1-Flash": DEFAULT_CONTEXT_TOKENS,
+    "MiniMax-M3": DEFAULT_CONTEXT_TOKENS,
+    "MiniMax-M4": 400_000,
+}
+DEFAULT_MODELS = list(MODEL_CONTEXT_TOKENS)
 #: WebUI 提供商源表单展示的占位/提醒（实际请求由插件覆盖）
 API_BASE_PLACEHOLDER = "由插件按登录区域自动注入（agent.minimax.cn / agent.minimax.io）"
 API_KEY_NOTICE = "此处无需 API Key：令牌由插件 /mmx login 的 OAuth 登录态接管"
 
-#: 官方客户端未配置 agent_id 时固定发送 main；上游模型为静态列表
+#: 官方客户端未配置 agent_id 时固定发送 main。
 _AGENT_ID = "main"
-MODELS = ["MiniMax-M3.1-Flash", "MiniMax-M3"]
+MODELS = DEFAULT_MODELS
 
-
-#: 官方工作台推理档位：MiniMax-M3.1-Flash（forced_on）按 output_config.effort 发送
-_EFFORT_LEVELS = ("default", "low", "medium", "high", "xhigh", "max")
-#: 模型请求形态：M3.1-Flash 按档位；MiniMax-M3（switchable）只有 adaptive/disabled 开关
+_EFFORT_LEVELS = ("default", *model_catalog.NAMED_EFFORTS)
+_M4_MODEL = "minimax-m4"
 _EFFORT_MODEL = "minimax-m3.1-flash"
 _SWITCH_MODEL = "minimax-m3"
 LLM_PATH_PREFIX = "/mavis/api/v1/llm"
@@ -133,11 +136,8 @@ def set_http_observer(observer: Callable[..., Any] | None) -> None:
     global _module_http_observer
     _module_http_observer = observer
 
-#: 云端模型列表的模块级缓存（WebUI 每次点击都会新建临时实例，缓存必须模块级）
-_MODELS_CACHE_TTL = 300.0
-_models_cache: list[str] = []
-_models_cache_at: float = 0.0
-_models_cache_region: str = ""
+# WebUI 临时实例和聊天实例共享同一份地区目录。
+_catalog_cache = model_catalog.RegionalCatalogCache(DEFAULT_MODELS)
 
 
 def set_token_source(
@@ -161,7 +161,7 @@ def set_token_source(
 
 def clear_token_source() -> None:
     global _module_token_getter, _module_token_refresher
-    global _module_models_fetcher, _models_cache, _models_cache_at, _models_cache_region
+    global _module_models_fetcher, _catalog_cache
     global _module_credentials_getter, _module_region_getter, _module_effort_getter
     global _module_http_observer
     _module_token_getter = _empty_token_getter
@@ -171,64 +171,17 @@ def clear_token_source() -> None:
     _module_region_getter = None
     _module_effort_getter = _default_effort
     _module_http_observer = None
-    _models_cache = []
-    _models_cache_at = 0.0
-    _models_cache_region = ""
+    _catalog_cache = model_catalog.RegionalCatalogCache(DEFAULT_MODELS)
 
 
 async def fetch_available_models(
     region: str = "cn", transport: Any | None = None
 ) -> list[str]:
-    """拉取云端模型目录（公开接口，无需登录）；失败返回空列表。
-
-    端点与解析对齐官方客户端 official-model-config-sync：
-    providers[providerId=minimax].config.models 的键即模型 ID，
-    model_order 提供官方排序（缺失时按字典序）。
-    """
-    import httpx
-
-    origin = MATRIX_BASES.get(region, MATRIX_BASES["cn"]).rstrip("/")
-    url = f"{origin}/mavis/api/v1/models"
-    try:
-        async with httpx.AsyncClient(timeout=10.0, transport=transport) as client:
-            res = await client.get(
-                url,
-                params={"region": region, "buildEnv": "prod"},
-                headers={"Accept": "application/json"},
-            )
-        res.raise_for_status()
-        payload = res.json()
-    except Exception:  # noqa: BLE001 - 目录接口失败时由调用方回退静态列表
-        return []
-    if not isinstance(payload, dict):
-        return []
-    providers = payload.get("providers")
-    if not isinstance(providers, list):
-        return []
-    config = next(
-        (
-            p.get("config")
-            for p in providers
-            if isinstance(p, dict) and p.get("providerId") == "minimax"
-        ),
-        None,
+    """返回公开目录的模型 ID；目录不可用时返回空列表。"""
+    catalog = await model_catalog.fetch_model_catalog(
+        region if region in MATRIX_BASES else "cn", transport
     )
-    if not isinstance(config, dict):
-        return []
-    models = config.get("models")
-    if not isinstance(models, dict) or not models:
-        return []
-    ids = [str(key) for key in models if str(key).strip()]
-    order = config.get("model_order")
-    if (
-        isinstance(order, list)
-        and order
-        and all(isinstance(item, str) for item in order)
-    ):
-        ranked = [item for item in order if item in ids]
-        rest = [item for item in ids if item not in ranked]
-        return ranked + rest
-    return ids
+    return list(catalog.models) if catalog else []
 
 
 def register_provider_adapter_type() -> bool:
@@ -310,41 +263,12 @@ class MiniMaxCodeProvider(ProviderAnthropic):
         provider_config["api_base"] = f"{origin}{LLM_PATH_PREFIX}"
         provider_config.setdefault("model", DEFAULT_MODELS[0])
         provider_config.setdefault("timeout", 120.0)
-        # custom_extra_body 归一化仅限两个已适配模型：reasoning_effort 旧别名与
-        # output_config/thinking 由请求准备统一落位（合并语义确定）；自定义模型
-        # 不弹任何字段，显式配置原样透传到最终请求
-        self._legacy_effort = ""
-        self._explicit_output_config: dict[str, Any] | None = None
-        self._explicit_thinking: dict[str, Any] | None = None
         extra_body = provider_config.get("custom_extra_body")
-        extra_body = dict(extra_body) if isinstance(extra_body, dict) else {}
-        model_name = str(provider_config.get("model", "")).strip().lower()
-        if model_name in (_EFFORT_MODEL, _SWITCH_MODEL):
-            legacy_effort = str(
-                extra_body.pop("reasoning_effort", "") or ""
-            ).strip().lower()
-            if legacy_effort:
-                # 非法旧别名告警并固定 default：不透传，也不向工作台档位滑落
-                self._legacy_effort = self._validated_effort(
-                    legacy_effort, provider_config.get("id"), model_name
-                )
-            output_config = extra_body.pop("output_config", None)
-            if isinstance(output_config, dict):
-                self._explicit_output_config = dict(output_config)
-                if "effort" in self._explicit_output_config:
-                    # 非法显式档位告警并固定 default，其余键原样保留
-                    self._explicit_output_config["effort"] = self._validated_effort(
-                        self._explicit_output_config["effort"],
-                        provider_config.get("id"),
-                        model_name,
-                    )
-            thinking = extra_body.pop("thinking", None)
-            if isinstance(thinking, dict):
-                self._explicit_thinking = dict(thinking)
-        provider_config["custom_extra_body"] = extra_body
+        self._raw_extra_body = dict(extra_body) if isinstance(extra_body, dict) else {}
         super().__init__(
             provider_config, provider_settings or {}, use_api_key=use_api_key
         )
+        self._configure_model_body(self._request_model({}))
         if token_getter is None:
             token_getter = _module_token
             if credentials_getter is None:
@@ -405,34 +329,9 @@ class MiniMaxCodeProvider(ProviderAnthropic):
         )
 
     async def get_models(self) -> list[str]:
-        """AstrBot WebUI「获取模型列表」入口：云端公开目录优先，失败回退静态。
-
-        WebUI 每次点击都会新建临时实例，缓存必须放模块级；键入 region 防止
-        双区域部署串缓存。
-        """
-        global _models_cache, _models_cache_at, _models_cache_region
-        region = self._current_region()
-        now = time.monotonic()
-        if (
-            _models_cache
-            and _models_cache_region == region
-            and now - _models_cache_at < _MODELS_CACHE_TTL
-        ):
-            return list(_models_cache)
-        fetched: list[str] = []
-        if _module_models_fetcher is not None:
-            try:
-                fetched = await _module_models_fetcher()
-            except Exception:  # noqa: BLE001 - 取数失败回退公开目录
-                fetched = []
-        if not fetched:
-            fetched = await fetch_available_models(region)
-        if fetched:
-            _models_cache = list(dict.fromkeys(fetched))
-            _models_cache_at = now
-            _models_cache_region = region
-            return list(_models_cache)
-        return list(DEFAULT_MODELS)
+        """按当前区域的公开目录顺序列出模型。"""
+        catalog = await _catalog_cache.get(self._current_region(), _module_models_fetcher)
+        return list(catalog.models)
 
     def get_current_key(self) -> str:
         return self._token_getter()
@@ -614,7 +513,79 @@ class MiniMaxCodeProvider(ProviderAnthropic):
             _REQUEST_SESSION_KEY.reset(session_token)
             _REQUEST_LOGIN_EPOCH.reset(epoch_token)
 
-    # ---- 请求参数（M3.1 effort 档位 / M3 thinking 开关） ----
+    # ---- 模型请求参数 ----
+
+    def _request_model(self, payloads: dict) -> str:
+        model = (
+            self._raw_extra_body.get("model") or payloads.get("model") or self.get_model()
+        )
+        return str(model).strip().lower()
+
+    def _configure_model_body(self, model: str) -> None:
+        """分离托管模型的推理字段，防止 SDK 在最后合并 extra_body 时覆盖它们。"""
+        self._body_model = model
+        extra = self._raw_extra_body.copy()
+        self.provider_config["custom_extra_body"] = extra
+        self._legacy_effort = ""
+        self._explicit_output_config: dict[str, Any] | None = None
+        self._explicit_thinking: dict[str, Any] | None = None
+        if model not in (_M4_MODEL, _EFFORT_MODEL, _SWITCH_MODEL):
+            return
+
+        self._legacy_effort = str(extra.pop("reasoning_effort", "") or "").strip().lower()
+        output = extra.pop("output_config", None)
+        if isinstance(output, dict):
+            self._explicit_output_config = output.copy()
+        thinking = extra.pop("thinking", None)
+        if isinstance(thinking, dict):
+            self._explicit_thinking = thinking.copy()
+        if model == _M4_MODEL:
+            return  # M4 的合法档位随本次请求区域变化。
+
+        provider_id = self.provider_config.get("id")
+        if self._legacy_effort:
+            self._legacy_effort = self._validated_effort(
+                self._legacy_effort, provider_id, model
+            )
+        if self._explicit_output_config and "effort" in self._explicit_output_config:
+            self._explicit_output_config["effort"] = self._validated_effort(
+                self._explicit_output_config["effort"], provider_id, model
+            )
+
+    async def _provider_for_request(self, payloads: dict) -> MiniMaxCodeProvider:
+        model = self._request_model(payloads)
+        provider = self
+        if model != self._body_model:
+            # 基类从实例读取 extra_body；单次切模型共享客户端，不改并发请求的配置。
+            provider = copy(self)
+            provider.provider_config = self.provider_config.copy()
+            provider._configure_model_body(model)
+        if model == _M4_MODEL:
+            catalog = await _catalog_cache.get(self._current_region(), _module_models_fetcher)
+            provider._apply_m4_policy(payloads, catalog.m4)
+        return provider
+
+    def _apply_m4_policy(self, payloads: dict, policy: model_catalog.EffortPolicy) -> None:
+        payloads.pop("thinking", None)
+        output = payloads.get("output_config")
+        output = output if isinstance(output, dict) else {}
+        configured = self._explicit_output_config or {}
+        native = self.thinking_config
+        explicit = (
+            configured.get("effort"),
+            output.get("effort"),
+            native.get("effort") if isinstance(native, dict) else None,
+            self._legacy_effort,
+            payloads.pop("reasoning_effort", None),
+        )
+        candidates = [value for value in explicit if value not in (None, "")]
+        effort = policy.resolve(candidates or [self._effort_getter()])
+        payloads["output_config"] = {**output, **configured, "effort": effort}
+
+    def _apply_thinking_config(self, payloads: dict) -> None:
+        if self._body_model != _M4_MODEL:
+            self._patch_m3_payloads(payloads)
+            super()._apply_thinking_config(payloads)
 
     @staticmethod
     def _validated_effort(raw: Any, provider_id: Any, model: Any) -> str:
@@ -642,9 +613,9 @@ class MiniMaxCodeProvider(ProviderAnthropic):
         effort = str(self._effort_getter() or "").strip().lower()
         return effort if effort in _EFFORT_LEVELS else "default"
 
-    def _patch_model_payloads(self, payloads: dict) -> None:
-        """按模型落最终 thinking/output_config；普通与流式共用，不碰其余字段。"""
-        model = str(self.get_model() or "").strip().lower()
+    def _patch_m3_payloads(self, payloads: dict) -> None:
+        """保留 M3.1-Flash 的档位与 M3 的思考开关。"""
+        model = self._body_model
         if model not in (_EFFORT_MODEL, _SWITCH_MODEL):
             return
         if model == _EFFORT_MODEL:
@@ -679,12 +650,14 @@ class MiniMaxCodeProvider(ProviderAnthropic):
             payloads["thinking"] = {"type": "adaptive"}
 
     async def _query(self, payloads: dict, tools: Any, **kwargs: Any):
-        self._patch_model_payloads(payloads)
-        return await super()._query(payloads, tools, **kwargs)
+        provider = await self._provider_for_request(payloads)
+        return await ProviderAnthropic._query(provider, payloads, tools, **kwargs)
 
     async def _query_stream(self, payloads: dict, tools: Any, **kwargs: Any):
-        self._patch_model_payloads(payloads)
-        async for chunk in super()._query_stream(payloads, tools, **kwargs):
+        provider = await self._provider_for_request(payloads)
+        async for chunk in ProviderAnthropic._query_stream(
+            provider, payloads, tools, **kwargs
+        ):
             yield chunk
 
 

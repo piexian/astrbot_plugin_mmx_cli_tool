@@ -781,9 +781,8 @@ class Main(star.Star):
             from .mmx.llm_provider import (
                 API_BASE_PLACEHOLDER,
                 API_KEY_NOTICE,
-                DEFAULT_CONTEXT_TOKENS,
-                DEFAULT_MODELS,
                 MANAGED_BY,
+                MODEL_CONTEXT_TOKENS,
                 PROVIDER_SOURCE_ID,
                 PROVIDER_TYPE,
             )
@@ -850,7 +849,7 @@ class Main(star.Star):
             )
 
         providers = config.setdefault("provider", [])
-        for model in DEFAULT_MODELS:
+        for model, context_tokens in MODEL_CONTEXT_TOKENS.items():
             entry_id = f"{PROVIDER_SOURCE_ID}/{model}"
             if any(isinstance(p, dict) and p.get("id") == entry_id for p in providers):
                 continue
@@ -862,7 +861,7 @@ class Main(star.Star):
                     "model": model,
                     "modalities": ["text", "tool_use"],
                     "custom_extra_body": {},
-                    "max_context_tokens": DEFAULT_CONTEXT_TOKENS,
+                    "max_context_tokens": context_tokens,
                 }
             )
             dirty = True
