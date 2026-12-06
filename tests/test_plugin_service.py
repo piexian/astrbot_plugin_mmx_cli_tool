@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from support import plugin_modules
+from test_keypool import swap_transport
 
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -328,6 +329,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_multi_key_state_queries_do_not_rotate(self):
         other = self.main.Main(self.context, {"api_key": ["fake-one", "fake-two"]})
         self.addAsyncCleanup(other.terminate)
+        await swap_transport(
+            other._client, httpx.Response(200, json={"model_remains": []})
+        )
         await other.initialize()
         svc = other.get_service()
 

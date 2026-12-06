@@ -17,6 +17,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from support import Event, plugin_modules  # noqa: E402
+from test_keypool import swap_transport  # noqa: E402
 from test_llm_provider import make_fake_context, provider_stubs  # noqa: E402
 
 from astrbot_plugin_mmx_cli_tool.mmx.errors import (  # noqa: E402
@@ -391,6 +392,9 @@ class KeyPoolTests(LoginKeyTestCase):
     config = {"api_key": ["sk-static-fake-1", "sk-static-fake-2"]}
 
     async def test_key_pool_counts_as_open_key_without_fetching(self):
+        await swap_transport(
+            self.plugin._client, httpx.Response(200, json={"model_remains": []})
+        )
         await self.plugin.initialize()
         self.login()
 

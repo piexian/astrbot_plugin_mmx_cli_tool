@@ -301,6 +301,9 @@ class WebApiTests(unittest.IsolatedAsyncioTestCase):
     # ------------------------------------------------------------------ OAuth
 
     async def test_oauth_start_poll_and_logout(self):
+        import httpx
+        from test_keypool import swap_transport
+
         auth = DeviceAuthInfo(
             device_code="device-code",
             user_code="ABCD-1234",
@@ -320,6 +323,9 @@ class WebApiTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._oauth.poll_device_token = AsyncMock(return_value=token)
         self.plugin._oauth.revoke = AsyncMock()
         self.plugin._account.fetch_api_key = AsyncMock(return_value="sk-cp-fake-key")
+        await swap_transport(
+            self.plugin._client, httpx.Response(200, json={"model_remains": [TEXT_QUOTA_ITEM]})
+        )
         web_request.reset(body={"region": "cn"})
 
         started = await self.call("oauth/start")
