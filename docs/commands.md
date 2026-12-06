@@ -57,7 +57,7 @@
 - 空格写法：值会一直读到下一个以 `--` 开头的词为止，所以多个词的值不用加引号，例如 `--lyrics 第一句 第二句`。
 - 等号写法：只读等号后面紧挨着的那一个词。值里有空格时，要用双引号括起来，例如 `--pronunciation="处理/(chu li)"`。
 - **描述要写在所有参数之前。** 如果把描述写在带值的参数后面，它会被当成那个参数的值。想把描述放后面，用 `--prompt`（图片、视频）或 `--text`（语音合成）显式指定；这时命令后面直接写的描述文字会被忽略。
-- 同一个参数写了多次，后面的覆盖前面的。只有 `--pronunciation` 例外，见下面「可重复的参数」。
+- 同一个参数写了多次，通常以后面的值为准。`--pronunciation` 和 `--reference-image` 会按出现顺序累积，见下面「可重复的参数」。
 
 **引号**：
 
@@ -72,7 +72,7 @@
 - 等号后面的值不区分大小写：`true`、`1`、`yes`、`on` 表示开，`false`、`0`、`no`、`off` 表示关；写别的值会回复「布尔参数值无效」。
 - 不能写成 `--prompt-optimizer false`：`false` 会被当成描述文字的一部分。
 
-**可重复的参数**：只有语音合成的 `--pronunciation`，写几次就累积几条。
+**可重复的参数**：语音合成的 `--pronunciation` 每次增加一条读音，H3 图片编辑的 `--reference-image` 每次增加一张参考图。第一张对应图 1，第二张对应图 2，最多 16 张。
 
 **可以省略值的参数**：图片的 `--subject-ref`，视频的 `--first-frame`、`--last-frame`、`--subject-image`。不写值时，插件会从你发的消息或引用的消息里取图片。“不写值”指它后面紧跟的是下一个以 `--` 开头的参数，或者消息已经结束；如果后面跟着普通文字，那段文字会被当成它的值。所以这几个参数要放在描述的后面，且它们后面只能接其他参数。
 
@@ -219,23 +219,24 @@
 
 **用法**：`/mmx image <描述> [参数]`
 
-按文字描述生成图片，生成后发送到当前聊天。路由在提交请求前一次性决定：已登录 MiniMax Code 走桌面网关 H3 Image；显式指定 `--model`、自定义宽高、`--seed`、参考图、加水印或关闭提示词优化时走开放平台。`default_image_model` 或 `--model` 为 `MiniMax-H3-Image` / `MiniMax-H3-Image-Highspeed` 时走开放平台 H3 文生图（`/v1/images/generations`，`--resolution` 映射为 `area`）。超时或部分成功不自动换路重试，部分失败会在日志中记录；`seed` 与参考图仅 image-01 系列支持，H3 模型传入会直接报错。
+普通文生图优先使用已登录的 Matrix 网关。指定模型、参考图、自定义尺寸、seed、base64 返回、水印或关闭提示词增强时走开放平台。`MiniMax-H3-Image` 与 `MiniMax-H3-Image-Highspeed` 的文生图使用 `/v1/images/generations`；提供参考图时只请求 `/v1/images/edits`，不会因为超时、错误或部分成功而重发。部分成功时保留成功图片。
 
 **参数**
 
 | 参数 | 别名 | 取值/类型 | 默认 | 说明 |
 |------|------|------|------|------|
 | `--prompt` | — | 文本 | — | 描述的显式写法。写了它，命令后面直接写的描述会被忽略 |
-| `--model` | — | 文本 | 不写，按登录态自动路由 | 显式指定图片模型将强制走开放平台；不写时 MiniMax Code 登录走 H3 Image，API Key 模式用配置项 `default_image_model`（`image-01` 系列走 `/v1/image_generation`，`MiniMax-H3-Image` / `MiniMax-H3-Image-Highspeed` 走 `/v1/images/generations`） |
-| `--aspect-ratio` | `--aspectRatio` | 文本 | 不写，不传给服务器 | 图片比例，如 `1:1`、`16:9` |
-| `--resolution` | — | `1K`、`2K`、`4K` | 不写，服务端默认 | H3 Image 路由（登录或 H3 模型）可用，映射为 H3 的 `area`；落到 image-01 时报错 |
-| `--n` | — | 整数 1 到 9 | `1` | 一次生成几张。注意：指令只会发送第一张 |
-| `--seed` | — | 整数 | 不写 | 随机种子，相同种子更容易得到相似的图 |
-| `--width` | — | 整数，512 到 2048，且是 8 的倍数 | 不写 | 自定义宽度，必须和 `--height` 一起写 |
-| `--height` | — | 整数，512 到 2048，且是 8 的倍数 | 不写 | 自定义高度，必须和 `--width` 一起写 |
-| `--prompt-optimizer` | `--promptOptimizer` | 开关 | 开启 | 让系统帮你优化描述；关闭写 `--prompt-optimizer=false`。H3 模型上关闭时必须同时指定 `--aspect-ratio` 或 `--width/--height`（服务端要求），否则报错 |
+| `--model` | — | 文本 | 自动路由 | 显式模型使用开放平台；未指定时，开放平台使用 `default_image_model` |
+| `--aspect-ratio` | `--aspectRatio` | `X:Y` | 服务端默认 | H3 支持 `auto`，或 X、Y 各为 1–300 且比例在 1:3 到 3:1 之间 |
+| `--resolution` | `--area` | `1K`、`2K`、`4K` | 服务端默认 | 两个名称只能用一个；Matrix 发送 `resolution`，开放平台 H3 发送 `area`，image-01 不支持 |
+| `--n` | — | 整数 | `1` | 开放平台 H3 可生成 1–10 张，Matrix 和 image-01 为 1–9 张；指令只发送第一张 |
+| `--seed` | — | 整数 | 不写 | 仅 image-01 支持 |
+| `--width`、`--height` | — | 成对的整数 | 不写 | image-01 每边为 512–2048 且是 8 的倍数；开放平台 H3 按下述面积和比例校验 |
+| `--size` | — | `auto` 或 `宽x高` | 不写 | 仅开放平台 H3，不能和 `--width`、`--height` 混用 |
+| `--prompt-optimizer` | `--promptOptimizer` | 开关 | 开启 | H3 编辑不能关闭；H3 文生图关闭时必须指定明确的尺寸或非 `auto` 比例 |
 | `--aigc-watermark` | `--aigcWatermark` | 开关 | 关闭 | 给图片加「AI 生成」水印 |
-| `--subject-ref` | `--subjectRef` | 可省略值，写法见下 | 不用 | 角色参考，让人物保持一致 |
+| `--subject-ref` | `--subjectRef` | 可省略值 | 不用 | image-01 角色参考，也可作为 H3 单图编辑简写 |
+| `--reference-image` | — | 每次一张，可重复 | 不用 | H3 编辑专用，按出现顺序对应图 1 至图 16；不能与 `--subject-ref` 同用 |
 | `--response-format` | `--responseFormat` | `url` 或 `base64` | `url` | 服务器返回图片的方式，一般不用改 |
 | `--out`、`--out-dir`、`--out-prefix` | — | 不支持 | — | 写了会被拒绝：「AstrBot 会自动保存并发送图片，不支持 --out 指定服务器路径」（后两个同理） |
 
@@ -246,6 +247,11 @@
 - `--subject-ref`（不写值）：使用当前消息或引用消息里的第一张图片；找不到图片时回复让你补充。
 - 图片是链接就直接用；是文件路径时必须在插件数据目录或 AstrBot 临时目录内，见[图片和音频从哪里来](#图片和音频从哪里来)。
 
+`--reference-image` 接受 HTTP(S) URL、图片 base64 data URI、`mm_file://文件ID` 和允许目录内的文件。只有显式模型或默认模型为 H3 时才会编辑；没有配置模型或默认是 image-01 时，传该参数会在本地报错。H3 的 `mm_file://` 引用须来自按 `image_generation_input` 用途上传的图片。
+
+H3 编辑的整个 JSON 请求体上限为 64 MiB，本地图片和 data URI 都按编码后的大小累计；超过上限时请改用 URL 或文件 ID。
+开启 HTTP 正文预览时，H3 请求的图片引用和响应的 URL、Base64 字段会被隐藏。
+
 **示例**
 
 ```
@@ -253,6 +259,7 @@
 /mmx image 赛博朋克夜景 --width 1024 --height 768 --seed 42 --aigc-watermark
 /mmx image 让这个角色在海边散步 --subject-ref
 /mmx image 一杯咖啡 --prompt-optimizer=false
+/mmx image 把图1改成图2的画风 --model MiniMax-H3-Image --reference-image a.png --reference-image b.jpg
 ```
 
 第 3 条需要同时附带或引用一张角色图片。
@@ -260,10 +267,10 @@
 **限制与注意**
 
 - `--n` 写多张时，插件会向服务器要求生成多张，但指令只发送第一张。想拿到所有图片，让 AI 调用工具，工具会保存并返回全部图片的路径。
-- `--width` 和 `--height` 只写一个会报错「--width 和 --height 必须同时提供」；不在范围内或不是 8 的倍数会报错「--width 必须在 512-2048 之间且为 8 的倍数」。
-- 图片先下载到 AstrBot 临时目录再发送；下载失败时，改为直接用服务器返回的远程图片地址发送。
+- H3 的描述去掉首尾空白后最长 32,000 字符。显式宽高或 `--size 宽x高` 的面积须为 655,360–20,000,000 像素，比例为 1:3–3:1（均含边界），不能再传 `--area`、`--resolution` 或 `--aspect-ratio`。`--size auto` 可配合比例与面积档位。
+- H3 默认使用 JPEG；`--response-format base64` 的所有输出总面积最多为 80,000,000 像素，自动尺寸按面积档位计算（默认 4K）。保存时按照实际 JPEG、PNG 或 WebP 内容选择扩展名。下载失败时，指令会尝试发送已有的远程链接。
 
-**对应 LLM 工具**：`mmx_generate_image`。参数名是驼峰写法：`prompt`、`model`、`aspectRatio`、`n`、`seed`、`width`、`height`、`promptOptimizer`、`aigcWatermark`、`subjectRef`、`responseFormat`。差别：工具的 `subjectRef` 必须写值，不会自动取消息里的图片；工具会返回所有图片的本地路径。
+**对应 LLM 工具**：`mmx_generate_image`。用 `referenceImages` 字符串数组按顺序传参考图，省略表示文生图，空数组会报错。`subjectRef` 必须写值，不自动取聊天图片。工具返回所有已保存图片的本地路径。其他驼峰参数为 `aspectRatio`、`promptOptimizer`、`aigcWatermark` 和 `responseFormat`。
 
 ## /mmx video
 

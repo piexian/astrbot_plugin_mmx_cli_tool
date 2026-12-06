@@ -16,7 +16,6 @@ from .utils import (
     resolve_data_path,
     resolve_image,
     resolve_local_input_path,
-    resolve_subject_reference,
 )
 from .video_business import validate_reference_media
 
@@ -188,47 +187,16 @@ class MiniMaxService:
         self._changed.set()
 
     @_business
-    async def generate_image(self, prompt, *, subject_ref=None, **options) -> dict:
-        p = self._plugin
-        _text(prompt, "prompt")
-        # Raw subject_reference is not a trusted-local input; normalize each image below.
-        refs = options.pop("subject_reference", None)
-        if refs and subject_ref:
-            raise ValueError("subject_ref 与 subject_reference 不能同时使用")
-        _options(p._image.generate, options, prompt=prompt, subject_reference=None)
-        _optional_texts(options, ("model", "aspect_ratio", "resolution"))
-        if subject_ref is not None:
-            _text(subject_ref, "subject_ref")
-        if options.get("seed") is not None and type(options["seed"]) is not int:
-            raise ValueError("seed 必须为整数")
-        n = options.get("n", 1)
-        if type(n) is not int or not 1 <= n <= 9:
-            raise ValueError("n 必须为 1-9 的整数")
-        width, height = options.get("width"), options.get("height")
-        if (width is None) != (height is None):
-            raise ValueError("width 和 height 必须同时提供")
-        for size in (width, height):
-            if size is not None and (
-                type(size) is not int or not 512 <= size <= 2048 or size % 8
-            ):
-                raise ValueError("尺寸必须为 512-2048 且为 8 的倍数")
-        if options.get("response_format", "url") not in ("url", "base64"):
-            raise ValueError("response_format 必须为 url 或 base64")
-        if options.get("resolution") not in (None, "1K", "2K", "4K"):
-            raise ValueError("resolution 必须为 1K、2K 或 4K")
-        for name in ("prompt_optimizer", "aigc_watermark"):
-            if name in options and type(options[name]) is not bool:
-                raise ValueError(f"{name} 必须为布尔值")
-        if subject_ref:
-            refs = await resolve_subject_reference(
-                subject_ref,
-                data_dir=str(p._plugin_data_dir),
-                extra_allowed_dirs=p._extra_dirs,
-            )
-        elif refs:
-            refs = await self._image_refs(refs)
-        self._check()
-        return await p._image.generate(prompt, subject_reference=refs, **options)
+    async def generate_image(
+        self, prompt, *, subject_ref=None, reference_images=..., **options
+    ) -> dict:
+        return await self._plugin._image.generate(
+            prompt,
+            subject_ref=subject_ref,
+            reference_images=reference_images,
+            _before_submit=self._check,
+            **options,
+        )
 
     async def _image_refs(self, refs):
         if not isinstance(refs, list):

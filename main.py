@@ -65,7 +65,6 @@ from .mmx.utils import (
     get_shared_temp_dir,
     resolve_existing_data_path,
     resolve_image,
-    resolve_subject_reference,
 )
 from .tools import (
     GenerateImageTool,
@@ -309,6 +308,8 @@ class Main(star.Star):
             self._matrix,
             self._oauth_available,
             self._default_image_model,
+            data_dir=str(self._plugin_data_dir),
+            extra_allowed_dirs=self._extra_dirs,
         )
         self._video = VideoAPI(
             self._client,
@@ -345,9 +346,7 @@ class Main(star.Star):
         self._tools = [
             GenerateImageTool(
                 self._image,
-                _data_dir,
                 cache_dir=_cache_dir,
-                extra_allowed_dirs=_extra_dirs,
             ),
             GenerateVideoTool(
                 self._video,
@@ -1650,50 +1649,29 @@ class Main(star.Star):
 
     @mmx_group.command("image")
     async def mmx_image(self, event: AstrMessageEvent, *, prompt: str = ""):
-        """生成图片。用法: /mmx image <描述> [--aspect-ratio 16:9] [--resolution 2K] [--seed 42]"""
+        """生成图片；H3 编辑可重复传 --reference-image <图片>。"""
         raw_args = _command_tail(event, prompt)
         try:
             args = parse_image_command(raw_args)
         except DirectCommandError as e:
             yield event.plain_result(str(e))
             return
-        if not raw_args:
-            yield event.plain_result(
-                "用法: /mmx image <描述> [--aspect-ratio 16:9] [--resolution 2K] [--seed 42]\n"
-                "例如: /mmx image a cute cat --aigc-watermark"
-            )
-            return
         try:
-            messages = event.get_messages()
             subject_ref_value = args.subject_ref
-            subject_ref_trusted = False
             if subject_ref_value == "":
                 subject_refs, _ = await extract_image_inputs(
-                    messages,
+                    event.get_messages(),
                     image_type=Comp.Image,
                     reply_type=Comp.Reply,
                     event=event,
                     limit=1,
                 )
                 subject_ref_value = subject_refs[0] if subject_refs else None
-                subject_ref_trusted = bool(subject_ref_value)
                 if not subject_ref_value:
                     yield event.plain_result(
                         "请为 --subject-ref 提供图片 URL 或插件数据目录内路径，或附带/引用一张图片后重试。"
                     )
                     return
-            subject_reference = (
-                await resolve_subject_reference(
-                    subject_ref_value,
-                    data_dir=None
-                    if subject_ref_trusted
-                    else str(self._plugin_data_dir),
-                    allow_trusted_local_path=subject_ref_trusted,
-                    extra_allowed_dirs=self._extra_dirs,
-                )
-                if subject_ref_value
-                else None
-            )
             result = await self._image.generate(
                 prompt=args.prompt,
                 model=args.model or None,
@@ -1705,7 +1683,10 @@ class Main(star.Star):
                 response_format=args.response_format,
                 prompt_optimizer=args.prompt_optimizer,
                 aigc_watermark=args.aigc_watermark,
-                subject_reference=subject_reference,
+                size=args.size,
+                area=args.area,
+                subject_ref=subject_ref_value,
+                reference_images=args.reference_images,
                 seed=args.seed,
             )
         except MiniMaxError as e:

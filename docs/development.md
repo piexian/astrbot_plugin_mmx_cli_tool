@@ -85,7 +85,8 @@
 | `mmx/sse.py` | `parse_sse`：SSE 解析器（转写流式使用） |
 | `mmx/utils.py` | 目录白名单路径解析、图片转 Data URI、命令分词、AstrBot 临时目录 |
 | `mmx/voice_gender.py` | 按音色 ID 与名称推断性别 |
-| `mmx/apis/image.py` | `ImageAPI`：图片生成与保存 |
+| `mmx/apis/image.py` | `ImageAPI`：选择图片路由、提交请求、归一化响应和保存图片 |
+| `mmx/image_inputs.py` | H3 输出尺寸、参考图解析和编辑请求的 JSON 大小校验 |
 | `mmx/apis/video.py` | `VideoAPI` 统一选择默认模型，按调用时的开放平台区域分派 V1/V2 生成和查询；H3 从 `content.url` 下载 |
 | `mmx/apis/speech.py` | `SpeechAPI`：语音合成、保存、音色列表 |
 | `mmx/apis/transcription.py` | `SpeechToTextAPI`、`TranscriptionOptions`：语音转文字（含 SSE 流收集） |

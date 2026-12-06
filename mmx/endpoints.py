@@ -37,6 +37,10 @@ def h3_image_generations_endpoint(base: str) -> str:
     return f"{base}/v1/images/generations"
 
 
+def h3_image_edits_endpoint(base: str) -> str:
+    return f"{base}/v1/images/edits"
+
+
 def video_gen_endpoint(base: str) -> str:
     """视频生成端点（V1 legacy）。"""
     return f"{base}/v1/video_generation"
