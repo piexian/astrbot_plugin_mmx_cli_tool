@@ -29,6 +29,7 @@ from .media_transfer import IMAGE_EXTENSIONS, MediaTransferError, guess_mime_typ
 from .oauth import DeviceAuthInfo, OAuthError
 from .plugin_service import ServiceError
 from .quota_usage import (
+    finite_window_remaining,
     is_video_quota_model,
     merge_quota_models,
     normalize_model_quota,
@@ -585,6 +586,21 @@ class MCodeWebAPI:
         }
 
     @staticmethod
+    def _plan_windows(
+        models: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """五小时额度优先取 general；旧套餐没有该行时合并非视频窗口。"""
+        general, interval, video = [], [], []
+        for name, model in merge_quota_models(models).items():
+            if name.strip().lower() == "general":
+                general.append(model["current"])
+            elif is_video_quota_model(name):
+                video.append(model["weekly"])
+            else:
+                interval.append(model["current"])
+        return general or interval, video
+
+    @staticmethod
     def _sum_int(windows: list[dict[str, Any]], key: str) -> int | None:
         values = [window.get(key) for window in windows]
         if not values or any(not isinstance(value, int) for value in values):
@@ -727,26 +743,16 @@ class MCodeWebAPI:
         if not models and balance is None:
             raise MiniMaxError(ErrorCategory.GENERAL, "额度查询失败，请稍后重试")
 
-        merged = merge_quota_models(models) if models else {}
-        interval_windows = [
-            item["current"]
-            for name, item in merged.items()
-            if not is_video_quota_model(name)
-        ]
-        video_windows = [
-            item["weekly"]
-            for name, item in merged.items()
-            if is_video_quota_model(name)
-        ]
+        interval_windows, video_windows = self._plan_windows(models)
         region = _text(plugin._region, 16) or "cn"
         return {
             "plan_name": (
                 f"Token Plan · {'国内站' if region == 'cn' else '国际站'}"
-                if merged
+                if models
                 else "账户余额 · 按量计费"
             ),
             "region": region,
-            "has_plan_quota": bool(merged),
+            "has_plan_quota": bool(models),
             "has_interval": self._has_usable_windows(interval_windows),
             "has_weekly_video": self._has_usable_windows(video_windows),
             "interval_5h": self._bucket(
@@ -818,21 +824,17 @@ class MCodeWebAPI:
         primary = normalized["weekly"] if is_video else normalized["current"]
         secondary = normalized["current"] if is_video else normalized["weekly"]
         window = primary
-        if (
-            window.get("remaining") is None
-            and window.get("remaining_percent") is None
-            and not window.get("unlimited")
-            and (
-                secondary.get("remaining") is not None
-                or secondary.get("remaining_percent") is not None
-                or secondary.get("unlimited")
-            )
+        remaining = finite_window_remaining(primary)
+        other_remaining = finite_window_remaining(secondary)
+        if (primary["unlimited"] and other_remaining == 0) or (
+            remaining is None
+            and primary["remaining_percent"] is None
+            and (other_remaining is not None or secondary["remaining_percent"] is not None)
         ):
-            window = secondary
+            window, remaining = secondary, other_remaining
 
         usage_count = raw.get("usage_count")
-        remaining = window.get("remaining")
-        if remaining is None and isinstance(usage_count, int):
+        if remaining is None and not window["unlimited"] and isinstance(usage_count, int):
             remaining = usage_count
 
         remains_time = window.get("remains_time")
@@ -848,7 +850,7 @@ class MCodeWebAPI:
             )
         )
         label = quota_window_label(window)
-        if label == "当前周期额度" and is_video:
+        if label == "当前周期额度" and window is normalized["weekly"]:
             label = "周额度"
         return {
             "model_name": name,
@@ -987,35 +989,18 @@ class MCodeWebAPI:
             },
             "updated_at_ms": _now_ms(),
         }
-        # Token Plan（OA）用量窗口：与 API Key 模式共用窗口解析；仅在存在有效窗口时下发
-        remains_models = _ok(remains).get("model_remains")
-        if remains_models:
-            merged = merge_quota_models(normalize_quota_models(remains_models))
-            if merged:
-                interval_windows = [
-                    item["current"]
-                    for name, item in merged.items()
-                    if not is_video_quota_model(name)
-                ]
-                video_windows = [
-                    item["weekly"]
-                    for name, item in merged.items()
-                    if is_video_quota_model(name)
-                ]
-                if self._has_usable_windows(interval_windows) or self._has_usable_windows(
-                    video_windows
-                ):
-                    payload["plan_name"] = "Coding Plan 用量"
-                if self._has_usable_windows(interval_windows):
-                    payload["interval_5h"] = self._bucket(
-                        interval_windows,
-                        fallback_label="当前周期额度",
-                    )
-                if self._has_usable_windows(video_windows):
-                    payload["weekly_video"] = self._bucket(
-                        video_windows,
-                        fallback_label="周额度",
-                    )
+        if models:
+            interval_windows, video_windows = self._plan_windows(
+                normalize_quota_models(models)
+            )
+            if self._has_usable_windows(interval_windows):
+                payload["interval_5h"] = self._bucket(
+                    interval_windows, fallback_label="当前周期额度"
+                )
+            if self._has_usable_windows(video_windows):
+                payload["weekly_video"] = self._bucket(video_windows, fallback_label="周额度")
+            if "interval_5h" in payload or "weekly_video" in payload:
+                payload["plan_name"] = "Coding Plan 用量"
         return payload
 
     async def _handle_account_usage(self) -> Any:

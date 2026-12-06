@@ -205,6 +205,8 @@ OAuth 登录（`mmx/oauth.py::OAuthClient`）：
 
 - `mmx_check_quota` 拿到的是配置里的 Key 列表；列表为空时传 `None`，`QuotaAPI.info` 回落到客户端当前的 Key（登录获取的 Key）。
 - 依次尝试 `quota_endpoints`（`/v1/token_plan/remains`、旧 openplatform 路径、旧 www 子域），遇到网络错误或 404/405 才换下一个；`sk-api-` 开头的 Key 改走 `/account/query_balance`，结果带 `kind: account_balance`。
+- 两个窗口分别以各自的 `status=3` 表示不限量；若两边的总数都为 0 且状态都为 3，则模型不在套餐内。旧周窗口若总数为 0、用量和余量均为 0 或缺失、剩余比例为 100% 且带周时间字段，也按不限量显示。
+- KeyPool 只在有限窗口的剩余次数或有效剩余比例为 0 时判定耗尽；缺少比例和状态的 `0/0` 是未知，不会覆盖另一个窗口。工作台的五小时额度优先显示 `general`，没有该行时沿用非视频窗口汇总。
 
 ### 错误分类
 
@@ -360,6 +362,7 @@ LLM 工具的 JSON 形态：
 - `text_chat`、`text_chat_stream` 入口从调用参数取会话键（`conversation_id`、`umo`、`session_id`，或第二个位置参数）；取不到就生成请求级随机键，同一次 401 重试内保持稳定。出站钩子读这个会话键，没有时再看请求扩展和 `x-astrbot-conversation-id` 头。
 - 请求头按白名单重建（`_rewrite_outgoing_headers`）：先删除除传输头（`accept-encoding`、`connection`、`content-length`、`host`）以外的全部头，再写入 `User-Agent: MiniMaxAgent`、`X-Mavis-Session-Id`、`X-Mavis-Agent-Id`、`X-Mavis-Timezone-Offset`、`anthropic-version`、`Content-Type`、`Accept`（请求体 `stream` 为真时是 `text/event-stream`）和 `Authorization: Bearer <OAuth 令牌>`。
 - 因此 AstrBot 头、SDK 遥测头和提供商源里的 `custom_headers` 都不会透传。
+- 当前 AstrBot 的 `tool_loop_agent_runner._iter_llm_responses` 向提供商传入 `session_id` 和 `conversation_id`，不提供桌面端使用的轮次 ID 或阶段。因此插件省略 `X-Mavis-Turn-Id` 和 `X-Mavis-Turn-Phase`，不会用会话 ID 代替轮次 ID。
 
 运行时回退、卸载与签到：
 

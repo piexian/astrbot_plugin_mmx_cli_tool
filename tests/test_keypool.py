@@ -6,6 +6,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -96,6 +97,45 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
         key, index = await pool.get_key("MiniMax-H3")
 
         self.assertEqual(("key-b", 1), (key, index))
+
+    async def test_unlimited_window_respects_the_other_window_when_selecting_keys(self):
+        interval = {
+            "model_name": "general",
+            "current_interval_status": 3,
+            "current_interval_total_count": 0,
+            "current_interval_usage_count": 0,
+        }
+        weekly = {"current_weekly_total_count": 50, "current_weekly_status": 1}
+        legacy_weekly = {
+            "current_weekly_total_count": 0,
+            "current_weekly_usage_count": 0,
+            "current_weekly_remaining_percent": 100,
+            "weekly_end_time": 604_800_000,
+        }
+        cases = (
+            (interval, -1),
+            (interval | weekly | {"current_weekly_remaining_count": 7}, 7),
+            (interval | weekly | {"current_weekly_remaining_count": 0}, 0),
+            (interval | {"current_weekly_remaining_percent": 0}, 0),
+            (interval | {"current_weekly_remaining_percent": -1}, -1),
+            (interval | legacy_weekly, -1),
+            ({"model_name": "general"} | legacy_weekly, -1),
+            (quota_item("general", 0) | {"current_weekly_status": 3}, 0),
+            (interval | {"current_weekly_total_count": 0, "current_weekly_status": 3}, 0),
+        )
+        for item, expected in cases:
+            with self.subTest(item=item):
+                pool = KeyPool(["key-a"])
+                fetch = AsyncMock(return_value={"model_remains": [item]})
+                self.assertEqual([], await pool.check_all_quotas(fetch))
+                state = pool.get_summary()["keys"][0]
+                self.assertEqual(expected, state["model_quotas"]["general"]["remaining"])
+                self.assertEqual(state["enabled"], expected != 0)
+                if expected == 0:
+                    with self.assertRaisesRegex(RuntimeError, "额度已用尽"):
+                        await pool.get_key("MiniMax-Text-01")
+                else:
+                    self.assertEqual(("key-a", 0), await pool.get_key("MiniMax-Text-01"))
 
     async def test_unknown_quota_keeps_round_robin(self):
         pool = KeyPool(["key-a", "key-b"])

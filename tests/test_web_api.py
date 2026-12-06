@@ -10,17 +10,18 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from support import UploadFile, WebApiContext, plugin_modules, web_request
+from support import Event, UploadFile, WebApiContext, plugin_modules, web_request
 
 from astrbot_plugin_mmx_cli_tool.mmx.canvas_store import (
     MAX_APPLIED_OPERATIONS,
     CanvasStoreError,
 )
 from astrbot_plugin_mmx_cli_tool.mmx.errors import ErrorCategory, MiniMaxError
+from astrbot_plugin_mmx_cli_tool.mmx.keypool import KeyPool
 from astrbot_plugin_mmx_cli_tool.mmx.oauth import (
     DeviceAuthInfo,
     OAuthError,
@@ -42,6 +43,19 @@ TEXT_QUOTA_ITEM = {
     "current_weekly_total_count": 0,
     "current_weekly_usage_count": 0,
     "current_weekly_status": 3,
+}
+
+UNLIMITED_5H = {
+    "model_name": "general",
+    "current_interval_status": 3,
+    "current_interval_total_count": 0,
+    "current_interval_remaining_count": 0,
+    "current_interval_remaining_percent": 0,
+    "start_time": 0,
+    "end_time": 18_000_000,
+    "remains_time": 60_000,
+    "current_weekly_total_count": 50,
+    "current_weekly_remaining_count": 30,
 }
 
 VIDEO_QUOTA_ITEM = {
@@ -180,6 +194,98 @@ class WebApiTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(quota["keys"], {"total": 2, "failed": 0})
+
+    def supply_plan_rows(self, rows: list[dict]) -> None:
+        from astrbot_plugin_mmx_cli_tool.mmx.account import AccountIdentity
+
+        response = {"model_remains": rows}
+        self.plugin._client.request_json = AsyncMock(return_value=response)
+        self.plugin._token_store.load = Mock(return_value=SimpleNamespace(region="cn"))
+        self.plugin._account.identity = AsyncMock(return_value=AccountIdentity(group_id="g"))
+        self.plugin._account.remains = AsyncMock(return_value=response)
+        self.plugin._account.credit_pool = AsyncMock(return_value={})
+        self.plugin._account.credit_details = AsyncMock(return_value={})
+        self.plugin._account.signin_status = AsyncMock(return_value={})
+
+    async def test_both_plan_routes_prefer_general_and_preserve_model_and_video_rows(self):
+        image = {**TEXT_QUOTA_ITEM, "model_name": "image"}
+        other_text = {**TEXT_QUOTA_ITEM, "model_name": "text"}
+        for text_row, status, percent, total in (
+            (UNLIMITED_5H, 3, 100, 0),
+            (other_text, 1, 75, 200),
+        ):
+            with self.subTest(model=text_row["model_name"]):
+                self.supply_plan_rows([image, text_row, VIDEO_QUOTA_ITEM])
+                quota = await self.call("quota")
+                account = await self.call("account/usage")
+                self.assertTrue(quota["has_interval"])
+                for payload in (quota, account):
+                    interval = payload["interval_5h"]
+                    self.assertEqual(status, interval["status"])
+                    self.assertEqual(percent, interval["remaining_percent"])
+                    self.assertEqual(total, interval["total"])
+                    self.assertEqual(status != 3, interval["has_counts"])
+                    self.assertEqual(30, payload["weekly_video"]["remaining"])
+                image_row, text_detail, video = account["model_remains"]
+                self.assertEqual(("image", 75), (image_row["model_name"], image_row["remaining"]))
+                self.assertEqual(status == 3, text_detail["unlimited"])
+                self.assertEqual((True, 30), (video["is_video"], video["remaining"]))
+
+    async def test_empty_week_does_not_exhaust_finite_or_unlimited_current_quota(self):
+        general = {
+            "model_name": "general",
+            "current_interval_total_count": 100,
+            "current_interval_usage_count": 50,
+            "current_weekly_total_count": 0,
+            "current_weekly_usage_count": 0,
+        }
+        for row, expected, unlimited in (
+            (general, 50, False),
+            (general | {"current_interval_status": 3}, -1, True),
+        ):
+            with self.subTest(unlimited=unlimited):
+                self.supply_plan_rows([row])
+                pool = KeyPool(["key-a"])
+                self.assertEqual([], await pool.check_all_quotas(self.plugin._quota.info))
+                quota = pool.get_summary()["keys"][0]["model_quotas"]["general"]
+                self.assertEqual(expected, quota["remaining"])
+                self.assertIsNone(quota["weekly_remaining"])
+                self.assertEqual(unlimited, quota["current_unlimited"])
+                self.assertEqual(("key-a", 0), await pool.get_key("general"))
+
+                detail = (await self.call("account/usage"))["model_remains"][0]
+                self.assertEqual(unlimited, detail["unlimited"])
+                self.assertEqual(100, detail["total"])
+
+    async def test_unlimited_interval_and_exhausted_week_reach_quota_entrypoints(self):
+        general = {**UNLIMITED_5H, "current_weekly_remaining_count": 0}
+        legacy = {
+            "model_name": "legacy",
+            "usage_count": 48,
+            "current_weekly_total_count": 0,
+            "current_weekly_usage_count": 0,
+        }
+        self.supply_plan_rows([general, legacy])
+
+        (quota,) = [reply async for reply in self.plugin.mmx_quota(Event())]
+        self.assertIn("  5小时额度: ∞\n  周额度: 已用100%", quota)
+        (usage,) = [reply async for reply in self.plugin.mmx_usage(Event())]
+        self.assertIn("套餐 general：5小时额度: ∞；周额度: 已用100%", usage)
+        self.assertIn("套餐 legacy：剩余 48 次", usage)
+        tool = next(t for t in self.context.llm_tools if t.name == "mmx_check_quota")
+        summary = json.loads(await tool.call(None))["models"][0]
+        self.assertEqual(
+            ("∞", None, "已用100%"),
+            (summary["current"], summary["current_reset"], summary["weekly"]),
+        )
+        sdk = await self.plugin.get_service().get_quota()
+        self.assertEqual([general, legacy], sdk["accounts"][0]["data"]["model_remains"])
+
+        account = await self.call("account/usage")
+        self.assertEqual(3, account["interval_5h"]["status"])
+        detail = account["model_remains"][0]
+        self.assertFalse(detail["unlimited"])
+        self.assertEqual(("周额度", 0), (detail["window_label"], detail["remaining"]))
 
     async def test_quota_reports_failure_when_no_data(self):
         self.plugin._quota.info = AsyncMock(side_effect=RuntimeError("网关 500"))

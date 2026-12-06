@@ -58,6 +58,7 @@ from .mmx.quota_usage import (
     format_quota_reset_time,
     format_quota_usage,
     is_video_quota_model,
+    normalize_model_quota,
     normalize_quota_models,
     quota_window_label,
 )
@@ -159,6 +160,15 @@ def _format_quota_window(label: str, window: dict, *, is_video: bool = False) ->
     if reset:
         text += "（即将重置）" if reset == "即将" else f"（{reset}后重置）"
     return text
+
+
+def _format_model_quota_windows(model: dict) -> tuple[str, str]:
+    current, weekly = model["current"], model["weekly"]
+    is_video = is_video_quota_model(model["model"])
+    return (
+        _format_quota_window(quota_window_label(current), current, is_video=is_video),
+        _format_quota_window("周额度", weekly, is_video=is_video),
+    )
 
 
 def _format_account_balance(result: dict) -> list[str]:
@@ -1284,11 +1294,18 @@ class Main(star.Star):
             models = remains.get("model_remains")
             if isinstance(models, list) and models:
                 for model in models[:5]:
-                    if isinstance(model, dict):
-                        lines.append(
-                            f"- 套餐 {model.get('model_name', '?')}："
-                            f"剩余 {model.get('usage_count', '?')} 次"
-                        )
+                    if not isinstance(model, dict):
+                        continue
+                    normalized = normalize_model_quota(model)
+                    windows = (normalized["current"], normalized["weekly"])
+                    if any(
+                        window["unavailable"] or window["remaining_percent"] is not None
+                        for window in windows
+                    ):
+                        usage = "；".join(_format_model_quota_windows(normalized))
+                    else:
+                        usage = f"剩余 {model.get('usage_count', '?')} 次"
+                    lines.append(f"- 套餐 {model.get('model_name', '?')}：{usage}")
             else:
                 lines.append("套餐余量：暂无数据")
         except MiniMaxError as e:
@@ -2095,14 +2112,8 @@ class Main(star.Star):
                 lines.append("查询失败或无额度信息。")
             else:
                 for m in model_remains:
-                    is_video = is_video_quota_model(m["model"])
                     lines.append(f"- {m['model']}")
-                    lines.append(
-                        f"  {_format_quota_window(quota_window_label(m['current']), m['current'], is_video=is_video)}"
-                    )
-                    lines.append(
-                        f"  {_format_quota_window('周额度', m['weekly'], is_video=is_video)}"
-                    )
+                    lines.extend(f"  {text}" for text in _format_model_quota_windows(m))
         if paged_multi_key:
             total_pages = max(1, (len(all_keys) + page_size - 1) // page_size)
             if page < total_pages:
