@@ -278,21 +278,23 @@
 - 同时加 `--first-frame` 和 `--last-frame`：首尾帧视频，用配置项 `default_video_sef_model` 的模型（默认 `MiniMax-Hailuo-02`）。
 - 加 `--subject-image`：角色参考视频，让人物保持一致，用配置项 `default_video_subject_model` 的模型（默认 `S2V-01`）。
 - 其他情况用配置项 `default_video_model` 的模型（默认 `MiniMax-Hailuo-2.3`）。写了 `--model` 则以它为准。
+- 如果首尾帧或角色参考的专属默认模型留空，插件按 V1 提交，不发送 `model`，也不改用普通默认模型。
 
 **参数**
 
 | 参数 | 别名 | 取值/类型 | 默认 | 说明 |
 |------|------|------|------|------|
 | `--prompt` | — | 文本 | — | 描述的显式写法。写了它，命令后面直接写的描述会被忽略 |
-| `--model` | — | 文本 | 按上面的规则自动选 | 指定视频模型，一般不用写。`MiniMax-H3` 有额外参数，见下 |
+| `--model` | — | 视频模型名 | 按上面的规则自动选 | 显式指定的模型优先；H3 系列按当前开放平台区域走 V2，旧视频模型走 V1 |
 | `--first-frame` | `--firstFrame` | 可省略值：图片链接、文件路径 | 不用 | 起始帧图片。不写值则使用消息里的图片 |
-| `--last-frame` | `--lastFrame` | 可省略值：图片链接、文件路径 | 不用 | 结束帧图片，必须同时写 `--first-frame`。不写值则使用消息里的图片 |
+| `--last-frame` | `--lastFrame` | 可省略值：图片链接、文件路径 | 不用 | H3 可单独使用尾帧，V1 必须同时提供首帧。不写值则使用消息里的图片 |
 | `--subject-image` | `--subjectImage` | 可省略值：图片链接、文件路径 | 不用 | 角色参考图，让人物保持一致。不写值则使用消息里的图片；不能和首尾帧一起用 |
 | `--callback-url` | `--callbackUrl` | 网址（URL） | 不用 | 视频完成后的回调地址 |
 | `--no-wait` | `--async` | 开关 | 关闭 | 提交后马上返回任务编号 `task_id`，不等待完成 |
 | `--poll-interval` | `--pollInterval` | 整数（秒） | 配置项 `video_poll_interval`（默认 `5`） | 等待期间每隔几秒查一次进度 |
-| `--duration` | — | 整数 4 到 15（秒） | `5` | 视频时长。仅 `MiniMax-H3` 模型有效，其他模型会忽略 |
-| `--ratio` | — | `adaptive`、`21:9`、`16:9`、`4:3`、`1:1`、`3:4`、`9:16` | 有图片输入时 `adaptive`，纯文字时 `16:9` | 画面比例。仅 `MiniMax-H3` 模型有效，其他模型会忽略 |
+| `--duration` | — | 整数秒 | `5` | 仅限 H3；Max 系列 5–15 秒，其他 4–15 秒 |
+| `--resolution` | — | 见下表 | 普通 H3 为 `2K`，其他为 `768P` | 仅限 H3 |
+| `--ratio` | — | `adaptive`、`21:9`、`16:9`、`4:3`、`1:1`、`3:4`、`9:16` | 纯文字 `16:9`；帧输入 `adaptive` | 仅限 H3；纯文字不能用 `adaptive`，首帧或尾帧会按输入图片自动定比例 |
 | `--download` | — | 不支持 | — | 写了会被拒绝：「AstrBot 会自动下载并发送视频，不支持 --download 指定服务器路径」 |
 
 关于从消息里取图片：`--first-frame`、`--last-frame`、`--subject-image` 不写值时，按下面的方式取图（图片来源见[图片和音频从哪里来](#图片和音频从哪里来)）：
@@ -307,21 +309,32 @@
 /mmx video 海边日落，海浪轻轻拍打
 /mmx video 让图里的人挥手 --first-frame
 /mmx video 从白天到夜晚 --first-frame --last-frame --no-wait
-/mmx video 一只猫在弹钢琴 --model MiniMax-H3 --duration 8 --ratio 16:9
+/mmx video 一只猫在弹钢琴 --model MiniMax-H3-Max --duration 8 --resolution 480P --ratio 16:9
 ```
 
 第 2 条需要同时附带或引用一张图片，第 3 条需要两张。
 
 **限制与注意**
 
-- 同时写 `--subject-image` 和 `--first-frame`/`--last-frame` 会报错；只写 `--last-frame` 不写 `--first-frame` 也会报错。
-- `MiniMax-H3` 不支持角色参考，写 `--subject-image` 会提示改用参考图片（参考图片只有 AI 工具支持，指令里没有这个参数）。
-- `MiniMax-H3` 的输出固定为 2K。纯文字生成时必须指定具体比例，不能用 `adaptive`；`--ratio` 不在上面的列表里、`--duration` 不在 4 到 15 之间，都会回复「视频生成失败」并说明原因。想用 `MiniMax-H3`，写 `--model MiniMax-H3`，或把配置项 `default_video_model` 改成它。
-- 等待时间上限是配置项 `video_timeout`（默认 `600` 秒）。超时只是不再等，视频仍在 MiniMax 后台生成，机器人会告诉你任务编号 `task_id`，并提示前往 MiniMax 控制台查看。
-- `--no-wait` 和超时返回的 `task_id` 没有对应的指令来查询，可以让 AI 调用 `mmx_video_task_get` 查进度、`mmx_video_download` 下载；查询 `MiniMax-H3` 的任务时，需要告诉 AI 模型是 `MiniMax-H3`。
-- 视频先下载到 AstrBot 临时目录再发送；下载失败时，如果服务器给了视频直链（`MiniMax-H3` 会给），就直接发送这个链接，否则回复「视频生成完成，但下载失败」。
+H3 视频模型以当前开放平台的区域为准。表中后缀接在 `MiniMax-H3` 后面，例如 `MiniMax-H3-Max`。
 
-**对应 LLM 工具**：`mmx_generate_video`，另有 `mmx_video_task_get`（查进度）和 `mmx_video_download`（下载）。参数名是驼峰写法：`prompt`、`model`、`firstFrame`、`lastFrame`、`subjectImage`、`callbackUrl`、`noWait`、`pollInterval`、`duration`、`ratio`。差别：工具还支持只给 `MiniMax-H3` 用的 `referenceImages`（最多 9 张）、`referenceVideos`（最多 3 个）、`referenceAudios`（最多 3 个，必须配合参考图或参考视频），指令里没有这些参数；工具的图片参数必须写值，不会自动取消息里的图片。
+| 模型 | 国内区分辨率 | 国际区分辨率 | 时长 |
+|---|---|---|---|
+| `MiniMax-H3` | 768P、2K | 480P、768P、2K | 4–15 秒 |
+| `-Highspeed`、`-Lite` | 480P、768P | 480P、768P | 4–15 秒 |
+| `-Max` | 480P、768P | 480P、768P | 5–15 秒 |
+| `-Max-Turbo` | 不支持 | 480P、768P | 5–15 秒 |
+| `-MG` | 不支持 | 768P、2K | 4–15 秒 |
+| `-NC` | 不支持 | 480P、768P | 4–15 秒 |
+
+- 角色参考不能与帧输入混用。H3 不支持 `--subject-image`；多模态参考可通过工具或 SDK 提供，不能和首尾帧混用。
+- 多模态参考默认使用 `adaptive`，但 Lite 和 NC 必须用具体比例，省略时插件发送 `16:9`。这两个模型使用首帧或尾帧时仍按 `adaptive` 处理。
+- 当前区域不支持的 H3 模型、分辨率或时长会在提交前报错，不会改走 V1。
+- 等待时间上限是配置项 `video_timeout`（默认 `600` 秒）。超时只是不再等，视频仍在 MiniMax 后台生成，机器人会告诉你任务编号 `task_id`，并提示前往 MiniMax 控制台查看。
+- 拿到 `task_id` 后，可以让 AI 用 `mmx_video_task_get` 查询，并传入生成时的模型名。一般默认模型可以省略；如果生成结果中的 `model` 是空字符串，查询时也传空字符串以使用 V1。
+- 插件先把视频下载到 AstrBot 临时目录再发送。H3 直接下载查询返回的 `video_url`，下载失败时改发直链；V1 用 `file_id` 下载。
+
+**对应 LLM 工具**：`mmx_generate_video`、`mmx_video_task_get`、`mmx_video_download`。生成工具参数为 `prompt`、`model`、`firstFrame`、`lastFrame`、`subjectImage`、`callbackUrl`、`noWait`、`pollInterval`、`duration`、`resolution`、`ratio`。H3 还接受 `referenceImages`（最多 9 张）、`referenceVideos`（最多 3 个）、`referenceAudios`（最多 3 个，需配合参考图或视频）。工具的图片参数必须写值，不会自动取消息里的图片。
 
 ## /mmx speech
 

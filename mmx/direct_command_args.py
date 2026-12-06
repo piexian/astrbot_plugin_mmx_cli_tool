@@ -75,6 +75,7 @@ class VideoCommandArgs:
     reference_images: tuple[str, ...] = ()
     reference_videos: tuple[str, ...] = ()
     reference_audios: tuple[str, ...] = ()
+    resolution: str | None = None
 
 
 @dataclass(frozen=True)
@@ -315,6 +316,7 @@ def parse_video_command(raw: str) -> VideoCommandArgs:
             "--pollInterval": "poll_interval",
             "--duration": "duration",
             "--ratio": "ratio",
+            "--resolution": "resolution",
         },
         optional_value_flags={
             "--first-frame",
@@ -335,8 +337,6 @@ def parse_video_command(raw: str) -> VideoCommandArgs:
     values["prompt"] = prompt
     _coerce_ints(values, ("poll_interval", "duration"))
     args = VideoCommandArgs(**values)
-    if args.last_frame and not args.first_frame:
-        raise DirectCommandError("--last-frame 需要同时提供 --first-frame")
     if args.subject_image and (args.first_frame or args.last_frame):
         raise DirectCommandError(
             "--subject-image 不能与 --first-frame/--last-frame 同时使用"
@@ -470,7 +470,7 @@ def _speech_usage() -> str:
 def _video_usage() -> str:
     return (
         "用法: /mmx video <描述> [--first-frame <图片>] [--last-frame <图片>] "
-        "[--subject-image <图片>] [--no-wait]"
+        "[--subject-image <图片>] [--model <模型>] [--duration <秒>] [--resolution <分辨率>] [--no-wait]"
     )
 
 

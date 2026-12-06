@@ -212,13 +212,6 @@ class Main(star.Star):
         self._video_poll_interval = int(config.get("video_poll_interval", 5))
         self._video_timeout = int(config.get("video_timeout", 600))
         self._default_image_model = str(config.get("default_image_model", "")).strip()
-        self._default_video_model = str(config.get("default_video_model", "")).strip()
-        self._default_video_sef_model = str(
-            config.get("default_video_sef_model", "")
-        ).strip()
-        self._default_video_subject_model = str(
-            config.get("default_video_subject_model", "")
-        ).strip()
         self._default_speech_model = str(config.get("default_speech_model", "")).strip()
         self._default_speech_voice = str(config.get("default_speech_voice", "")).strip()
 
@@ -317,7 +310,12 @@ class Main(star.Star):
             self._oauth_available,
             self._default_image_model,
         )
-        self._video = VideoAPI(self._client)
+        self._video = VideoAPI(
+            self._client,
+            default_model=str(config.get("default_video_model", "")).strip(),
+            default_sef_model=str(config.get("default_video_sef_model", "")).strip(),
+            default_subject_model=str(config.get("default_video_subject_model", "")).strip(),
+        )
         self._search = SearchAPI(self._client)
         self._vision = VisionAPI(self._client)
         self._quota = QuotaAPI(self._client)
@@ -355,14 +353,11 @@ class Main(star.Star):
                 self._video,
                 self._video_poll_interval,
                 self._video_timeout,
-                self._default_video_model,
-                self._default_video_sef_model,
-                self._default_video_subject_model,
-                _data_dir,
+                data_dir=_data_dir,
                 cache_dir=_cache_dir,
                 extra_allowed_dirs=_extra_dirs,
             ),
-            QueryVideoTaskTool(self._video, self._default_video_model),
+            QueryVideoTaskTool(self._video),
             DownloadVideoTool(self._video, _data_dir, cache_dir=_cache_dir),
             WebSearchTool(self._search),
             DescribeImageTool(self._vision, _data_dir, extra_allowed_dirs=_extra_dirs),
@@ -1817,9 +1812,9 @@ class Main(star.Star):
                     "--subject-image 不能与 --first-frame/--last-frame 同时使用"
                 )
                 return
-            if last_frame_ref and not first_frame_ref:
-                yield event.plain_result("--last-frame 需要同时提供 --first-frame")
-                return
+            selected_model, _ = self._video.resolve_generation_model(
+                args.model, first_frame_ref, last_frame_ref, subject_image_ref
+            )
             first_frame = (
                 await resolve_image(
                     first_frame_ref,
@@ -1861,49 +1856,26 @@ class Main(star.Star):
                 if subject_image_ref
                 else None
             )
-            selected_model = (
-                args.model
-                or (
-                    self._default_video_sef_model
-                    if first_frame and last_frame
-                    else self._default_video_subject_model
-                    if subject_reference
-                    else self._default_video_model
-                )
-                or None
+            result = await self._video.generate(
+                prompt=args.prompt,
+                model=selected_model,
+                first_frame_image=first_frame,
+                last_frame_image=last_frame,
+                subject_reference=subject_reference,
+                duration=args.duration,
+                ratio=args.ratio,
+                resolution=args.resolution,
+                callback_url=args.callback_url,
             )
-            is_v2_cmd = selected_model == "MiniMax-H3"
-            if is_v2_cmd and subject_reference:
-                yield event.plain_result(
-                    "MiniMax-H3 不支持角色一致性（S2V）。请改用参考图片，或移除 --subject-image。"
-                )
-                return
-            if is_v2_cmd:
-                result = await self._video.generate(
-                    prompt=args.prompt,
-                    model=selected_model,
-                    first_frame_image=first_frame,
-                    last_frame_image=last_frame,
-                    duration=args.duration,
-                    ratio=args.ratio,
-                    callback_url=args.callback_url,
-                )
-            else:
-                result = await self._video.generate(
-                    prompt=args.prompt,
-                    model=selected_model,
-                    first_frame_image=first_frame,
-                    last_frame_image=last_frame,
-                    subject_reference=subject_reference,
-                    callback_url=args.callback_url,
-                )
             task_id = result.get("task_id", "")
             if not task_id:
                 yield event.plain_result("视频任务提交失败：未返回任务 ID。")
                 return
+            model_label = selected_model or '""'
+            task_info = f"task_id={task_id}，model={model_label}"
             if args.no_wait:
                 yield event.plain_result(
-                    f"视频任务已提交。task_id={task_id}，可稍后查询生成结果。"
+                    f"视频任务已提交。{task_info}，可稍后查询生成结果。"
                 )
                 return
 
@@ -1942,7 +1914,7 @@ class Main(star.Star):
                         )
             except TimeoutError:
                 yield event.plain_result(
-                    f"⏰ 视频生成超时。task_id={task_id}，请前往 MiniMax 控制台查看。"
+                    f"⏰ 视频生成超时。{task_info}，请前往 MiniMax 控制台查看。"
                 )
         except MiniMaxError as e:
             yield event.plain_result(friendly_message(e))

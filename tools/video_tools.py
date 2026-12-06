@@ -15,7 +15,7 @@ from astrbot.core.astr_agent_context import AstrAgentContext
 
 from ..mmx.apis.video import VideoAPI
 from ..mmx.utils import resolve_image
-from ..mmx.video_business import VideoInputError, validate_h3_subject, validate_video_mode
+from ..mmx.video_business import VideoInputError, validate_reference_media
 from .schema import array_param, boolean_param, integer_param, object_parameters, string_param
 from .result import tool_result
 
@@ -41,9 +41,6 @@ class GenerateVideoTool(FunctionTool):
         api: VideoAPI,
         poll_interval: int = 5,
         video_timeout: int = 600,
-        default_model: str = "",
-        default_sef_model: str = "",
-        default_subject_model: str = "",
         data_dir: str = ".",
         cache_dir: str | None = None,
         extra_allowed_dirs: list[str] | None = None,
@@ -57,7 +54,7 @@ class GenerateVideoTool(FunctionTool):
                 "  I2V: firstFrame image\n"
                 "  SEF: firstFrame + lastFrame (start-end frame interpolation)\n"
                 "  S2V: subjectImage (character consistency)\n"
-                "  V2 (MiniMax-H3): set model=MiniMax-H3 for 2K generation with duration/ratio/reference media\n"
+                "  H3 video models: text, first/last frame, or reference media; duration, resolution and ratio.\n"
                 "Model selection follows plugin configuration unless explicitly set."
             ),
             parameters=object_parameters(
@@ -65,13 +62,13 @@ class GenerateVideoTool(FunctionTool):
                     "prompt": string_param("Video description (required)"),
                     "model": string_param(
                         "Model override. Omit to use plugin default_video_model or the configured SEF/S2V model. "
-                        "Set to MiniMax-H3 to enable V2 generation (2K, duration/ratio/reference media)."
+                        "H3 video models use V2; available variants depend on the open platform region."
                     ),
                     "firstFrame": string_param(
                         "First frame image (URL, plugin-data path, or AstrBot temp path)."
                     ),
                     "lastFrame": string_param(
-                        "Last frame image (URL, plugin-data path, or AstrBot temp path). Requires firstFrame."
+                        "Last frame image. H3 accepts a last frame alone; V1 also requires firstFrame."
                     ),
                     "subjectImage": string_param(
                         "Subject reference image for character consistency (URL, plugin-data path, or AstrBot temp path)."
@@ -87,10 +84,14 @@ class GenerateVideoTool(FunctionTool):
                     ),
                     # V2 (MiniMax-H3) 参数
                     "duration": integer_param(
-                        "Output duration in seconds (4-15). Only for MiniMax-H3."
+                        "H3 duration in whole seconds: 5-15 for Max/Max-Turbo, otherwise 4-15."
+                    ),
+                    "resolution": string_param(
+                        "H3 output resolution: 480P, 768P or 2K, depending on the model and region."
                     ),
                     "ratio": string_param(
-                        "Aspect ratio: adaptive, 21:9, 16:9, 4:3, 1:1, 3:4, 9:16. Only for MiniMax-H3."
+                        "H3 aspect ratio: adaptive, 21:9, 16:9, 4:3, 1:1, 3:4, 9:16. Frames use adaptive; "
+                        "text and Lite/NC reference media need a concrete ratio."
                     ),
                     "referenceImages": array_param(
                         "Reference images for MiniMax-H3 (URL, plugin-data path, or AstrBot temp path). Up to 9.",
@@ -111,12 +112,14 @@ class GenerateVideoTool(FunctionTool):
         self._api = api
         self._poll_interval = poll_interval
         self._video_timeout = video_timeout
-        self._default_model = default_model
-        self._default_sef_model = default_sef_model
-        self._default_subject_model = default_subject_model
         self._data_dir = data_dir
         self._cache_dir = cache_dir or data_dir
         self._extra_allowed_dirs = extra_allowed_dirs
+
+    async def _resolve_image(self, value: str) -> str:
+        return await resolve_image(
+            value, data_dir=self._data_dir, extra_allowed_dirs=self._extra_allowed_dirs
+        )
 
     async def call(
         self, context: ContextWrapper[AstrAgentContext], **kwargs
@@ -140,104 +143,35 @@ class GenerateVideoTool(FunctionTool):
         poll_interval = kwargs.get("pollInterval") or self._poll_interval
 
         try:
-            validate_video_mode(first_frame, last_frame, subject_image, model)
+            reference_images = kwargs.get("referenceImages")
+            reference_videos = kwargs.get("referenceVideos")
+            reference_audios = kwargs.get("referenceAudios")
+            validate_reference_media(reference_images, reference_videos, reference_audios)
+            selected_model, _ = self._api.resolve_generation_model(
+                model, first_frame, last_frame, subject_image
+            )
+            subject_reference = None
+            if subject_image:
+                image = await self._resolve_image(subject_image)
+                subject_reference = [{"type": "character", "image": [image]}]
+            if reference_images:
+                reference_images = [await self._resolve_image(p) for p in reference_images]
+            result = await self._api.generate(
+                prompt=prompt,
+                model=selected_model,
+                first_frame_image=await self._resolve_image(first_frame) if first_frame else None,
+                last_frame_image=await self._resolve_image(last_frame) if last_frame else None,
+                subject_reference=subject_reference,
+                reference_images=reference_images,
+                reference_videos=reference_videos,
+                reference_audios=reference_audios,
+                duration=kwargs.get("duration"),
+                ratio=kwargs.get("ratio"),
+                resolution=kwargs.get("resolution"),
+                callback_url=callback_url,
+            )
         except VideoInputError as exc:
             return tool_result(json.dumps(exc.payload, ensure_ascii=False))
-
-        # 构建 subject_reference（image 必须为数组，对齐 mmx-cli）
-        subject_reference = None
-        if subject_image:
-            converted_subject = await resolve_image(
-                subject_image,
-                data_dir=self._data_dir,
-                extra_allowed_dirs=self._extra_allowed_dirs,
-            )
-            subject_reference = [{"type": "character", "image": [converted_subject]}]
-
-        # 插件数据目录内路径转 Data URI（对齐 mmx-cli Rn 函数）
-        resolved_first = (
-            await resolve_image(
-                first_frame,
-                data_dir=self._data_dir,
-                extra_allowed_dirs=self._extra_allowed_dirs,
-            )
-            if first_frame
-            else None
-        )
-        resolved_last = (
-            await resolve_image(
-                last_frame,
-                data_dir=self._data_dir,
-                extra_allowed_dirs=self._extra_allowed_dirs,
-            )
-            if last_frame
-            else None
-        )
-        selected_model = (
-            model
-            or (
-                self._default_sef_model
-                if resolved_first and resolved_last
-                else self._default_subject_model
-                if subject_reference
-                else self._default_model
-            )
-            or None
-        )
-        # V2 (MiniMax-H3) 模型分支
-        is_v2 = selected_model == "MiniMax-H3"
-        try:
-            validate_video_mode(first_frame, last_frame, subject_image, selected_model)
-            validate_h3_subject(selected_model, subject_image)
-        except VideoInputError as exc:
-            return tool_result(json.dumps(exc.payload, ensure_ascii=False))
-
-        # V2 媒体解析：本地图片转 data URI，URL/ mm_file:// 原样
-        resolved_ref_images: list[str] | None = None
-        resolved_ref_videos: list[str] | None = None
-        resolved_ref_audios: list[str] | None = None
-        if is_v2:
-            ref_images_raw = kwargs.get("referenceImages") or []
-            if ref_images_raw:
-                resolved_ref_images = [
-                    await resolve_image(
-                        str(p),
-                        data_dir=self._data_dir,
-                        extra_allowed_dirs=self._extra_allowed_dirs,
-                    )
-                    for p in ref_images_raw
-                ]
-            # 参考视频/音频：URL 或 mm_file:// ID 原样传递，本地路径暂不支持（需大文件 base64）
-            ref_videos_raw = kwargs.get("referenceVideos") or []
-            if ref_videos_raw:
-                resolved_ref_videos = [str(p) for p in ref_videos_raw]
-            ref_audios_raw = kwargs.get("referenceAudios") or []
-            if ref_audios_raw:
-                resolved_ref_audios = [str(p) for p in ref_audios_raw]
-
-        try:
-            if is_v2:
-                result = await self._api.generate(
-                    prompt=prompt,
-                    model=selected_model,
-                    first_frame_image=resolved_first,
-                    last_frame_image=resolved_last,
-                    reference_images=resolved_ref_images,
-                    reference_videos=resolved_ref_videos,
-                    reference_audios=resolved_ref_audios,
-                    duration=kwargs.get("duration"),
-                    ratio=kwargs.get("ratio"),
-                    callback_url=callback_url,
-                )
-            else:
-                result = await self._api.generate(
-                    prompt=prompt,
-                    model=selected_model,
-                    first_frame_image=resolved_first,
-                    last_frame_image=resolved_last,
-                    subject_reference=subject_reference,
-                    callback_url=callback_url,
-                )
         except Exception as e:
             logger.error(f"[mmx] 视频生成失败: {e}")
             return tool_result(
@@ -249,14 +183,17 @@ class GenerateVideoTool(FunctionTool):
         task_id = result.get("task_id", "")
         status = result.get("status", "Unknown")
 
-        if no_wait or not task_id:
+        if not task_id:
+            return tool_result(_hint_json("未返回视频任务 ID", "请检查任务提交结果"))
+        if no_wait:
             return tool_result(
                 json.dumps(
                     {
                         "ok": True,
                         "task_id": task_id,
+                        "model": selected_model,
                         "status": status,
-                        "hint": "使用 mmx_video_task_get 工具查询进度，mmx_video_download 下载视频",
+                        "hint": "使用 mmx_video_task_get 查询进度，model 与生成时相同",
                     },
                     ensure_ascii=False,
                 )
@@ -272,10 +209,12 @@ class GenerateVideoTool(FunctionTool):
             )
             file_id = final.get("file_id", "")
             v2_url = final.get("video_url", "")
+            if not file_id and not v2_url:
+                return tool_result(_hint_json("视频任务未返回可下载文件", f"请查询任务 {task_id}"))
             resp = {
                 "ok": True,
                 "task_id": task_id,
-                "status": "Success",
+                "status": final.get("status", "Success"),
                 "file_id": file_id,
                 "video_url": v2_url,
             }
@@ -310,6 +249,7 @@ class GenerateVideoTool(FunctionTool):
                     {
                         "ok": True,
                         "task_id": task_id,
+                        "model": selected_model,
                         "status": "Processing",
                         "message": f"视频仍在生成中，task_id={task_id}，请稍后查询",
                         "hint": "使用 mmx_video_task_get 工具查询进度",

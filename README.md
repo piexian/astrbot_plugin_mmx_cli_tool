@@ -48,7 +48,7 @@ AI 在对话中可以自动调用下面 17 个工具。
 | `mmx_generate_image` | 按文字描述画图，支持比例、角色参考等；图片先存到本地再发送 | 所有人 |
 | `mmx_generate_video` | 按文字描述（可加首尾帧）生成视频，等生成完再存到本地发送 | 所有人 |
 | `mmx_video_task_get` | 查询视频任务的进度 | 所有人 |
-| `mmx_video_download` | 用文件 ID 把做好的视频下载到本地 | 所有人 |
+| `mmx_video_download` | 用 V1 文件 ID 或 H3 视频直链下载到本地 | 所有人 |
 | `mmx_file_upload` | 把插件数据目录或 AstrBot 临时目录里的文件传到 MiniMax 存储 | 仅管理员 |
 | `mmx_file_list` | 列出已传到 MiniMax 存储的文件 | 仅管理员 |
 | `mmx_file_delete` | 删除已传到 MiniMax 存储的文件 | 仅管理员 |
@@ -88,7 +88,10 @@ AI 在对话中可以自动调用下面 17 个工具。
 ```
 /mmx video 海边日落，海浪轻轻拍打
 /mmx video 让图里的人挥手 --first-frame   # 同时附带或引用一张图片
+/mmx video 海边日落 --model MiniMax-H3-Max --resolution 768P --duration 8
 ```
+
+国内区可用 `MiniMax-H3`、`-Highspeed`、`-Lite`、`-Max`，国际区另有 `-Max-Turbo`、`-MG`、`-NC`。普通 H3 默认 2K，其他 H3 视频模型默认 768P；可选分辨率、时长和画面比例见[视频参数表](docs/commands.md#mmx-video)。
 
 ### 语音合成
 

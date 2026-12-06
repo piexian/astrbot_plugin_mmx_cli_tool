@@ -254,7 +254,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             lambda: self.service.generate_image("cat", width=513, height=512),
             lambda: self.service.generate_image("cat", endpoint="/arbitrary"),
             lambda: self.service.generate_video(
-                "cat", last_frame_image="https://example.com/x"
+                "cat", model="MiniMax-Hailuo-02", last_frame_image="https://example.com/x"
             ),
             lambda: self.service.generate_video(
                 "cat", model="MiniMax-H3", subject_image="https://example.com/x"
@@ -428,8 +428,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         tool = next(t for t in self.tools if t.name == "mmx_generate_video")
         for tool_options, sdk_options in (
             (
-                {"lastFrame": "https://example.com/x"},
-                {"last_frame_image": "https://example.com/x"},
+                {"model": "MiniMax-Hailuo-02", "lastFrame": "https://example.com/x"},
+                {"model": "MiniMax-Hailuo-02", "last_frame_image": "https://example.com/x"},
             ),
             (
                 {

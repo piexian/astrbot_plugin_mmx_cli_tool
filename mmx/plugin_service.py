@@ -18,7 +18,7 @@ from .utils import (
     resolve_local_input_path,
     resolve_subject_reference,
 )
-from .video_business import validate_h3_subject, validate_video_mode
+from .video_business import validate_reference_media
 
 FEATURES = (
     "image.generate",
@@ -268,44 +268,21 @@ class MiniMaxService:
         _text(prompt, "prompt")
         refs = options.pop("subject_reference", None)
         first, last = options.get("first_frame_image"), options.get("last_frame_image")
-        validate_video_mode(first, last, subject_image or refs, options.get("model"))
         if subject_image and refs:
             raise ValueError("subject_image 与 subject_reference 不能同时使用")
-        options["model"] = (
-            options.get("model")
-            or (
-                p._default_video_sef_model
-                if first and last
-                else p._default_video_subject_model
-                if subject_image or refs
-                else p._default_video_model
-            )
-            or None
-        )
-        model = options["model"]
         _options(p._video.generate, options, prompt=prompt, subject_reference=None)
-        _optional_texts(options, ("model", "ratio", "callback_url"))
-        validate_video_mode(first, last, subject_image or refs, model)
-        validate_h3_subject(model, subject_image or refs)
-        v2_names = (
-            "reference_images",
-            "reference_videos",
-            "reference_audios",
-            "duration",
-            "ratio",
+        _optional_texts(options, ("model", "ratio", "resolution", "callback_url"))
+        validate_reference_media(
+            options.get("reference_images"),
+            options.get("reference_videos"),
+            options.get("reference_audios"),
         )
-        if model != "MiniMax-H3" and any(
-            options.get(name) is not None for name in v2_names
-        ):
-            raise ValueError("参考媒体、duration 和 ratio 仅支持 MiniMax-H3")
-        if options.get("duration") is not None and type(options["duration"]) is not int:
-            raise ValueError("duration 必须为整数")
+        options["model"], _ = p._video.resolve_generation_model(
+            options.get("model"), first, last, subject_image or refs
+        )
         for name in ("first_frame_image", "last_frame_image"):
             if options.get(name):
                 options[name] = await self._resolve_image(options[name])
-        for name in ("reference_images", "reference_videos", "reference_audios"):
-            if options.get(name) is not None and not isinstance(options[name], list):
-                raise ValueError(f"{name} 必须为列表")
         if options.get("reference_images"):
             options["reference_images"] = [
                 await self._resolve_image(v) for v in options["reference_images"]
@@ -333,9 +310,7 @@ class MiniMaxService:
         _text(task_id, "task_id")
         _optional_texts({"model": model}, ("model",))
         p = self._plugin
-        return await p._video.get_task(
-            task_id, model=model or p._default_video_model or None
-        )
+        return await p._video.get_task(task_id, model=model)
 
     @_business
     async def wait_video_task(
@@ -358,7 +333,7 @@ class MiniMaxService:
             task_id,
             poll_interval=interval,
             timeout=deadline,
-            model=model or p._default_video_model or None,
+            model=model,
         )
 
     @_business

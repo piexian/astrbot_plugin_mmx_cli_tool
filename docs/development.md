@@ -78,7 +78,7 @@
 | `mmx/direct_command_args.py` | `/mmx` 指令参数解析器与参数 dataclass |
 | `mmx/files.py` | `FileAPI`：开放平台文件上传、列表、删除、检索 |
 | `mmx/transcription.py` | `TranscriptionService`：转写的输入边界、附件下载、结果保存策略 |
-| `mmx/video_business.py` | 视频模式校验与 `VideoInputError`（带 `hint`、`example` 的结构化载荷） |
+| `mmx/video_business.py` | H3 视频分区能力表、时长/分辨率/比例校验与视频模式约束 |
 | `mmx/attachment_input.py` | 从消息链解析音频附件（含 OneBot 回退） |
 | `mmx/vision_input.py` | 从消息链和引用消息提取图片并落到本地 |
 | `mmx/quota_usage.py` | 额度响应的解析、合并与展示 |
@@ -86,7 +86,7 @@
 | `mmx/utils.py` | 目录白名单路径解析、图片转 Data URI、命令分词、AstrBot 临时目录 |
 | `mmx/voice_gender.py` | 按音色 ID 与名称推断性别 |
 | `mmx/apis/image.py` | `ImageAPI`：图片生成与保存 |
-| `mmx/apis/video.py` | `VideoAPI`：V1 与 V2（`MiniMax-H3`）视频生成、查询、轮询、下载 |
+| `mmx/apis/video.py` | `VideoAPI` 统一选择默认模型，按调用时的开放平台区域分派 V1/V2 生成和查询；H3 从 `content.url` 下载 |
 | `mmx/apis/speech.py` | `SpeechAPI`：语音合成、保存、音色列表 |
 | `mmx/apis/transcription.py` | `SpeechToTextAPI`、`TranscriptionOptions`：语音转文字（含 SSE 流收集） |
 | `mmx/apis/search.py` | `SearchAPI`：联网搜索 |
@@ -180,6 +180,7 @@ OAuth 登录（`mmx/oauth.py::OAuthClient`）：
 ```
 
 - Key 取值顺序（`MiniMaxClient.request`）：`api_key_override`（Matrix、账号接口、逐 Key 查额度用）> `key_getter(model)`（Key 池）> 固定 `api_key`。图片、视频、语音与转写请求会把模型名传给池（`search`、`vision` 请求不带模型名），供按模型额度选择。
+- `MiniMaxClient.open_platform_region` 按当前主机判断视频区域：`api.minimax.cn` 和 `api.minimaxi.com` 是国内区，`api.minimax.io` 是国际区。自定义代理使用配置的 `region`。
 - 固定 Key 为 `None` 才抛 `RuntimeError`；`Main` 未配置 Key 时传的是空串，请求会带着空 Bearer 发出并得到 401。
 - 超时默认取配置项 `timeout`（默认 300 秒），调用方可用 `timeout=` 覆盖；Matrix、账号接口都显式指定。
 - 业务错误可能出现在 HTTP 200 的 `base_resp.status_code` 或顶层 `error` 里，只有 `request_json` 与 `decode_json_response` 会检查；直接用 `request()` 的调用（视频下载、字幕转写）和账号接口（自己解析信封）不走这项检查。
@@ -238,7 +239,7 @@ LLM 工具的 JSON 形态：
 - 成功：`{"ok": true, ...}`。
 - 参数缺失或互斥：`{"ok": false, "error", "hint", "example"}`；视频、语音合成缺 `text`、看图缺图片这几类还带 `docs`（MiniMax 官方文档链接）；视频模式冲突直接返回 `VideoInputError.payload`。
 - 调用失败：`{"ok": false, "error": "<动作>失败: <异常文本>"}`，没有 `hint`；转写工具的失败结果另带 `category` 与 `retryable`。非管理员调用文件工具：`error` 为"权限不足"，带 `hint`。
-- 工具并不保证永不抛异常：图片、视频工具里解析本地路径的步骤在 `try` 之外，越界路径会以 `ValueError` 抛给 AstrBot。
+- 工具并不保证永不抛异常：图片工具里解析本地路径的步骤在 `try` 之外，越界路径会以 `ValueError` 抛给 AstrBot。
 
 ### 旁路的刷新与重试
 
@@ -320,7 +321,7 @@ LLM 工具的 JSON 形态：
 
 1. 先有封装层方法（`mmx/apis/` 或 `MatrixAPI`）；工具参数只用 `schema.py` 的辅助函数，不写 `default`、`oneOf` 等被拒绝的关键字。
 2. `call` 里先校验必填参数，缺失时返回 `{"ok": false, "error", "hint", "example"}`。
-3. 封装层调用放进 `try`：失败 `logger.error` 并返回 `{"ok": false, "error": "<动作>失败: <异常>"}`。解析本地路径的代码最好也放进 `try`，避免像图片、视频工具那样把 `ValueError` 抛给 AstrBot。
+3. 封装层调用放进 `try`：失败 `logger.error` 并返回 `{"ok": false, "error": "<动作>失败: <异常>"}`。解析本地路径的代码最好也放进 `try`，避免像图片工具那样把 `ValueError` 抛给 AstrBot。
 4. 产出媒体就保存到 `cache_dir`，返回本地路径，并在 `hint` 里提醒模型用本地路径发送。
 5. 仅管理员可用的工具在 `call` 开头调用 `_admin_only_result(context)`。
 6. 在 `tools/__init__.py` 导出，在 `Main.__init__` 的 `self._tools` 里实例化；同步 `tests/test_plugin_wiring.py` 里的注册数量断言，以及 README 的工具表和数量；要对外开放时再扩展 SDK。
