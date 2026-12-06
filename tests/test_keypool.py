@@ -61,7 +61,11 @@ class ResolveQuotaModelTests(unittest.TestCase):
     def test_maps_request_models_to_quota_names(self):
         cases = [
             ("MiniMax-H3", ["video"], "video"),
+            ("MiniMax-H3-Max", ["MiniMax-H3-Image", "video"], "video"),
+            ("MiniMax-H3-Image", iter(["MiniMax-H3-Max", "image"]), "image"),
             ("MiniMax-Hailuo-2.3", ["MiniMax-Hailuo-2.3", "general"], "MiniMax-Hailuo-2.3"),
+            ("MiniMax-Hailuo-2.3", ["图片", "视频"], "视频"),
+            ("video", ["I2V-01"], "I2V-01"),
             ("image-01", {"image"}, "image"),
             ("speech-2.8-hd", ["audio"], "audio"),
             ("MiniMax-Text-01", ["general"], "general"),
@@ -71,10 +75,39 @@ class ResolveQuotaModelTests(unittest.TestCase):
             with self.subTest(model=model, known=known):
                 self.assertEqual(expected, resolve_quota_model(model, known))
 
+    def test_h3_requests_and_quota_rows_match_only_their_own_family(self):
+        cases = (
+            ("MiniMax-H3-Image", "image"),
+            ("MiniMax-H3-Image-Highspeed", "image"),
+            ("MiniMax-H3", "video"),
+            ("MiniMax-H3-Highspeed", "video"),
+            ("MiniMax-H3-Lite", "video"),
+            ("MiniMax-H3-Max", "video"),
+            ("MiniMax-H3-Max-Turbo", "video"),
+            ("MiniMax-H3-MG", "video"),
+            ("MiniMax-H3-NC", "video"),
+        )
+        for model, family in cases:
+            with self.subTest(model=model):
+                other = "image" if family == "video" else "video"
+                for known in (["video", "image"], ["image", "video"]):
+                    self.assertEqual(family, resolve_quota_model(model, known))
+                self.assertEqual(model, resolve_quota_model(family, [model]))
+                self.assertEqual("", resolve_quota_model(other, [model]))
+                self.assertEqual("", resolve_quota_model(model, [other]))
+                self.assertEqual(
+                    model, resolve_quota_model(model.lower(), [family, model])
+                )
+
     def test_unmatched_model_degrades_to_unknown(self):
         self.assertEqual("", resolve_quota_model("mystery-model", ["general"]))
         self.assertEqual("", resolve_quota_model("MiniMax-H3", ["general"]))
         self.assertEqual("", resolve_quota_model("", ["general"]))
+        unknown = "MiniMax-H3-Future"
+        self.assertEqual("", resolve_quota_model(unknown, ["video", "image"]))
+        self.assertEqual("", resolve_quota_model("video", [unknown]))
+        self.assertEqual("", resolve_quota_model("other-unknown", [unknown]))
+        self.assertEqual(unknown, resolve_quota_model(unknown, ["video", unknown]))
 
     def test_exact_name_wins_over_family(self):
         self.assertEqual(
@@ -97,6 +130,32 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
         key, index = await pool.get_key("MiniMax-H3")
 
         self.assertEqual(("key-b", 1), (key, index))
+
+    async def test_h3_selection_and_exhaustion_use_separate_balances(self):
+        image = "MiniMax-H3-Image-Highspeed"
+        video = "MiniMax-H3-Max"
+        pool = KeyPool(["key-a", "key-b"])
+        fetch = quota_fetcher(
+            {
+                "key-a": {"video": 10, "image": 90},
+                "key-b": {"MiniMax-H3-Image": 10, "video": 90},
+            }
+        )
+        self.assertEqual([], await pool.check_all_quotas(fetch))
+        self.assertEqual(("key-a", 0), await pool.get_key(image))
+        self.assertEqual(("key-b", 1), await pool.get_key(video))
+
+        await pool.mark_model_exhausted(0, image)
+        await pool.mark_model_exhausted(1, video)
+        self.assertEqual(
+            [{"image": 0, "video": 10}, {"MiniMax-H3-Image": 10, "video": 0}],
+            [
+                {name: row["remaining"] for name, row in key["model_quotas"].items()}
+                for key in pool.get_summary()["keys"]
+            ],
+        )
+        self.assertEqual(("key-b", 1), await pool.get_key(image))
+        self.assertEqual(("key-a", 0), await pool.get_key(video))
 
     async def test_unlimited_window_respects_the_other_window_when_selecting_keys(self):
         interval = {

@@ -6,46 +6,47 @@ import math
 from collections.abc import Iterable
 from typing import Any
 
+from .video_business import is_h3_video_model_name
+
 VIDEO_QUOTA_MODEL_KEYWORDS = ("video", "hailuo", "t2v", "i2v", "s2v", "视频")
-
-
-def is_video_quota_model(model: object) -> bool:
-    return any(word in str(model or "").lower() for word in VIDEO_QUOTA_MODEL_KEYWORDS)
-
-
-# 额度接口返回计划级模型名（如 general、video），请求里是具体模型 ID，靠关键字归类
 QUOTA_MODEL_FAMILIES: dict[str, tuple[str, ...]] = {
-    "video": ("video", "hailuo", "t2v", "i2v", "s2v", "h3", "视频"),
+    "video": VIDEO_QUOTA_MODEL_KEYWORDS,
     "image": ("image", "t2i", "图片", "绘图"),
     "speech": ("speech", "audio", "tts", "asr", "transcri", "语音", "音频"),
     "text": ("text", "chat", "general", "文本", "对话", "通用"),
 }
 
 
+def _quota_model_family(model: str) -> str:
+    if is_h3_video_model_name(model):
+        return "video"
+    lowered = model.lower()
+    for family, keywords in QUOTA_MODEL_FAMILIES.items():
+        if any(word in lowered for word in keywords):
+            return family
+    return ""
+
+
+def is_video_quota_model(model: object) -> bool:
+    return _quota_model_family(str(model or "")) == "video"
+
+
 def resolve_quota_model(model: str, known: Iterable[str]) -> str:
     """把请求模型映射成额度接口返回的模型名；对不上时返回空串。"""
-    name = str(model or "").strip()
+    name = str(model or "").strip().lower()
     if not name:
         return ""
-    lowered = name.lower()
-    for candidate in known:
-        if str(candidate).lower() == lowered:
-            return str(candidate)
+    candidates = tuple(map(str, known))
+    for candidate in candidates:
+        if candidate.lower() == name:
+            return candidate
 
-    family = next(
-        (
-            fam
-            for fam, words in QUOTA_MODEL_FAMILIES.items()
-            if any(word in lowered for word in words)
-        ),
-        "",
-    )
+    family = _quota_model_family(name)
     if not family:
         return ""
-    for candidate in known:
-        text = str(candidate).lower()
-        if any(word in text for word in QUOTA_MODEL_FAMILIES[family]):
-            return str(candidate)
+    for candidate in candidates:
+        if _quota_model_family(candidate) == family:
+            return candidate
     return ""
 
 

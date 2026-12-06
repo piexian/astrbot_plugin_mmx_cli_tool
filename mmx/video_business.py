@@ -63,6 +63,12 @@ _H3_GLOBAL = {
     "MiniMax-H3-NC": _H3_CN["MiniMax-H3-Lite"],
 }
 _H3_BY_REGION = {"cn": _H3_CN, "global": _H3_GLOBAL}
+_H3_VIDEO_NAMES = frozenset(name.lower() for name in _H3_GLOBAL)
+
+
+def is_h3_video_model_name(model: str) -> bool:
+    """按名称识别任一区域支持的 H3 视频模型。"""
+    return model.strip().lower() in _H3_VIDEO_NAMES
 
 
 def h3_video_model(model: str | None, region: str) -> H3VideoModel | None:

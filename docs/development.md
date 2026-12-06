@@ -197,7 +197,7 @@ OAuth 登录（`mmx/oauth.py::OAuthClient`）：
 接线（第 4 节之外的实际代码路径）：
 
 - `Main.initialize` 在多 Key 时启动 `_key_quota_loop`，`terminate` 取消；循环每 `QUOTA_CACHE_TTL`（300 秒）调用 `KeyPool.refresh_if_stale(self._quota.info, force=True)` 刷新全部 Key 的额度，刷新失败按 Key 返回说明并由循环记 debug 日志。
-- 请求带 `model` 时用 `resolve_quota_model` 把请求模型映射到额度接口的模型名：先找同名，再按 image/video/speech/text 关键字归类，对不上按"额度未知"处理（不做猜测）。
+- `resolve_quota_model` 先按名称匹配套餐额度，再用同一规则给请求和候选项归类（image/video/speech/text）；H3 视频按 `mmx/video_business.py` 的型号表识别，不与图片额度互配，匹配不到就按“额度未知”处理。
 - 非 2xx 响应由 `MiniMaxClient.request` 把 `(key_index, model, error)` 交给 `Main._on_pool_error`：`QUOTA` 把该模型剩余记为 0，`AUTH` 停用该 Key。回写本身失败时把异常挂到原始 `MiniMaxError` 的 note 上，不覆盖它。
 - HTTP 200 内的业务额度错误（`base_resp.status_code`）不回写，最多滞后一个刷新周期。
 
