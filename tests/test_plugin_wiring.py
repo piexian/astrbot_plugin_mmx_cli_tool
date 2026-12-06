@@ -95,7 +95,7 @@ class PluginWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(results[0][0], File)
         path = Path(results[0][0].file_)
         self.assertEqual(".vtt", path.suffix)
-        self.assertEqual("WEBVTT\n\n字幕", path.read_text())
+        self.assertEqual("WEBVTT\n\n字幕", path.read_text(encoding="utf-8"))
 
     async def test_invalid_transcription_does_not_call_api_or_tts(self):
         tool = next(t for t in self.registered if t.name == "mmx_speech_transcribe")

@@ -12,6 +12,7 @@ import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 
 def get_shared_temp_dir() -> str:
@@ -120,10 +121,9 @@ def _strip_file_scheme(path: str) -> str:
     value = str(path).strip()
     if value.startswith("file://"):
         parsed = urlparse(value)
-        local_path = unquote(parsed.path)
         if parsed.netloc and parsed.netloc != "localhost":
-            return f"//{parsed.netloc}{local_path}"
-        return local_path
+            return f"//{parsed.netloc}{unquote(parsed.path)}"
+        return url2pathname(parsed.path)
     return value
 
 

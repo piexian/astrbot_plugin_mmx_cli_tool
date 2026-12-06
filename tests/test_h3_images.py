@@ -172,6 +172,7 @@ class H3ImageTests(unittest.IsolatedAsyncioTestCase):
             ({"subject_ref": PNG}, PNG),
             ({"subject_ref": "type=character,image=" + PNG}, PNG),
             ({"subject_ref": FILE_ID}, FILE_ID),
+            ({"reference_images": [self.local.as_uri()]}, PNG),
             (
                 {
                     "subject_reference": [
@@ -401,7 +402,7 @@ class H3ImageTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertFalse(result["ok"])
                     self.assertIn("目录", result["error"])
-                    (error,) = await self.command(f"edit --reference-image {name}")
+                    (error,) = await self.command(f'edit --reference-image "{name}"')
                     self.assertIn("目录", error)
             (error,) = await self.command(
                 "edit --subject-ref", messages=[Component(path=str(outside))]
