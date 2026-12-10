@@ -86,16 +86,36 @@ jobs:
 
       - name: 打包插件 ZIP
         if: steps.ver.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          STAGE=astrbot_plugin_mmx_cli_tool
-          rm -rf "$STAGE" "${STAGE}-${{ steps.ver.outputs.tag }}.zip"
-          mkdir -p "$STAGE"
-          cp -r .astrbot-plugin mmx tools views "$STAGE"/
-          find "$STAGE" -type d -name '__pycache__' -exec rm -rf {} +
-          find "$STAGE" -type f -name '*.pyc' -delete
-          cp CHANGELOG.md LICENSE README.md _conf_schema.json logo.png main.py metadata.yaml "$STAGE"/
-          zip -qr "${STAGE}-${{ steps.ver.outputs.tag }}.zip" "$STAGE"
-          test -s "${STAGE}-${{ steps.ver.outputs.tag }}.zip"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          source = Path(os.environ.get("GITHUB_WORKSPACE", "."))
+          root = "astrbot_plugin_mmx_cli_tool"
+          archive = f"{root}-{os.environ['TAG']}.zip"
+          with ZipFile(archive, "x", compression=ZIP_DEFLATED) as package:
+              package.write(source, root)
+              for name in (
+                  "CHANGELOG.md", "LICENSE", "README.md", "_conf_schema.json", "logo.png",
+                  "main.py", "metadata.yaml", "service_protocol.py", "contract/minimax/__init__.pyi",
+              ):
+                  package.write(source / name, f"{root}/{name}")
+              for name in (".astrbot-plugin", "mmx", "tools", "views"):
+                  directory = source / name
+                  package.write(directory, f"{root}/{name}")
+                  for path in sorted(directory.rglob("*")):
+                      relative = path.relative_to(source)
+                      if "__pycache__" not in relative.parts and path.suffix != ".pyc":
+                          package.write(path, f"{root}/{relative.as_posix()}")
+
+          with ZipFile(archive) as package:
+              for name in ("service_protocol.py", "contract/minimax/__init__.pyi"):
+                  package.getinfo(f"{root}/{name}")
+          PY
 
       - name: 创建并推送版本标签
         if: steps.ver.outputs.should_release == 'true'

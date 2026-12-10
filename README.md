@@ -18,7 +18,7 @@
    - **自己填写 API Key**：到 [MiniMax Token Plan（国内站）](https://platform.minimaxi.com/user-center/payment/token-plan) 获取 Key，填进插件配置的 `api_key`。同时把 `region` 选成 Key 所属的网站：`cn` 是国内站，`global` 是国际站。
 3. **试一试**：发送 `/mmx image 一只戴帽子的猫`，稍等片刻就能收到图片。
 
-运行要求：AstrBot 4.26.0 及以上（「MCode 工作台」需要；更低版本只能用聊天指令和 AI 工具），Python 依赖 httpx 0.27.0 及以上。
+运行要求：AstrBot 4.30.4 及以上，Python 3.12 及以上，httpx 0.28.1 及以上。
 
 ## 需要准备什么
 
