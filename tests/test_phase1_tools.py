@@ -8,6 +8,7 @@ import httpx
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -120,6 +121,8 @@ class Phase1ToolTests(unittest.IsolatedAsyncioTestCase):
         self.main, self.tools_pkg = self._ctx.__enter__()
         self.api = _FakeMatrixAPI()
         self.media = _FakeMedia()
+        self.music = self.tools_pkg.GenerateMusicTool(self.api, self.media, str(self.cache), operation=nullcontext)
+        self.sfx = self.tools_pkg.GenerateSoundEffectTool(self.api, self.media, str(self.cache), operation=nullcontext)
 
     def tearDown(self):
         self._ctx.__exit__(None, None, None)
@@ -270,7 +273,7 @@ class Phase1ToolTests(unittest.IsolatedAsyncioTestCase):
     # ---------- 音乐与音效生成 ----------
 
     async def test_generate_music_success(self):
-        tool = self.tools_pkg.GenerateMusicTool(self.api, self.media, str(self.cache))
+        tool = self.music
         resp = self._payload(
             await tool.call(None, prompt="轻快的 lo-fi", lyrics="啦啦啦", format="wav")
         )
@@ -280,12 +283,12 @@ class Phase1ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(Path(resp["file_path"]).is_file())
 
     async def test_generate_music_missing_prompt(self):
-        tool = self.tools_pkg.GenerateMusicTool(self.api, self.media, str(self.cache))
+        tool = self.music
         resp = self._payload(await tool.call(None, prompt=""))
         self.assertFalse(resp["ok"])
 
     async def test_generate_music_invalid_format_defaults_mp3(self):
-        tool = self.tools_pkg.GenerateMusicTool(self.api, self.media, str(self.cache))
+        tool = self.music
         resp = self._payload(await tool.call(None, prompt="史诗", format="flac"))
         self.assertTrue(resp["ok"])
         self.assertEqual("mp3", self.api.calls[0][3])
@@ -293,14 +296,14 @@ class Phase1ToolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_generate_music_download_failure_returns_url(self):
         self.media.fail_download = True
-        tool = self.tools_pkg.GenerateMusicTool(self.api, self.media, str(self.cache))
+        tool = self.music
         resp = self._payload(await tool.call(None, prompt="雨声"))
         self.assertTrue(resp["ok"])
         self.assertNotIn("file_path", resp)
         self.assertEqual("https://cdn.example.com/out.mp3", resp["audio_url"])
 
     async def test_generate_sound_effect_success(self):
-        tool = self.tools_pkg.GenerateSoundEffectTool(self.api, self.media, str(self.cache))
+        tool = self.sfx
         resp = self._payload(await tool.call(None, prompt="玻璃碎裂"))
         self.assertTrue(resp["ok"])
         self.assertEqual(("sfx", "玻璃碎裂"), self.api.calls[0])
@@ -308,14 +311,13 @@ class Phase1ToolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tools_propagate_api_errors(self):
         self.api.error = RuntimeError("boom")
-        for cls, kwargs in (
-            ("SearchImagesTool", {"query": "x"}),
-            ("GenerateMusicTool", {"prompt": "x"}),
-            ("GenerateSoundEffectTool", {"prompt": "x"}),
+        for tool, kwargs in (
+            (self.tools_pkg.SearchImagesTool(self.api, self.media, str(self.cache)), {"query": "x"}),
+            (self.music, {"prompt": "x"}),
+            (self.sfx, {"prompt": "x"}),
         ):
-            tool = getattr(self.tools_pkg, cls)(self.api, self.media, str(self.cache))
             resp = self._payload(await tool.call(None, **kwargs))
-            self.assertFalse(resp["ok"], cls)
+            self.assertFalse(resp["ok"], tool.name)
             self.assertIn("boom", resp["error"])
 
     # ---------- 指令解析 ----------

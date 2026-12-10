@@ -259,6 +259,38 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b"video-fixture", Path(saved["file_path"]).read_bytes())
         self.assert_urls(("POST", CN + "/v2/video_generation"), ("GET", CN + V2_QUERY), ("GET", CDN))
 
+    async def test_wait_existing_video_uses_submission_model_without_resubmitting(self):
+        submit = self.tools["mmx_generate_video"]
+        wait = self.tools["mmx_video_task_wait"]
+        for options, model, version, query in (
+            ({"subjectImage": IMAGE}, "", "v1", V1_QUERY),
+            ({}, H3 + "-Lite", "v2", V2_QUERY),
+        ):
+            with self.subTest(model=model):
+                self.requests.clear()
+                submitted = json.loads(await submit.call(None, prompt="scene", noWait=True, **options))
+                self.assertEqual((TASK, model), (submitted["task_id"], submitted["model"]))
+                generation = ("POST", f"{CN}/{version}/video_generation")
+                self.assert_urls(generation)
+                result = json.loads(await wait.call(None, taskId=TASK, model=model, pollInterval=1))
+                self.assertEqual(TASK, result["task_id"])
+                self.assertEqual(b"video-fixture", Path(result["file_path"]).read_bytes())
+                retrieve = [("GET", CN + "/v1/files/retrieve?file_id=f1")] if version == "v1" else []
+                self.assert_urls(generation, ("GET", CN + query), *retrieve, ("GET", CDN))
+
+    async def test_wait_errors_do_not_generate_or_download(self):
+        wait = self.tools["mmx_video_task_wait"]
+        for args in ({}, {"taskId": " "}, {"taskId": TASK, "model": 1},
+                     {"taskId": TASK, "pollInterval": False}, {"taskId": TASK, "pollInterval": -1}):
+            with self.subTest(args=args):
+                self.assertFalse(json.loads(await wait.call(None, **args))["ok"])
+        self.assert_urls()
+        self.statuses = ["failed"]
+        result = json.loads(await wait.call(None, taskId=TASK))
+        self.assertFalse(result["ok"])
+        self.assertIn("failed", result["error"])
+        self.assert_urls(("GET", CN + V2_QUERY))
+
     async def test_explicit_international_model_overrides_defaults_at_all_entries(self):
         self.plugin._client.set_credentials("test-key", GLOBAL)
         model = H3 + "-NC"

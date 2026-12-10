@@ -41,13 +41,14 @@
 
 ## 功能一览
 
-AI 在对话中可以自动调用下面 17 个工具。
+AI 在对话中可以自动调用下面 18 个工具。
 
 | 工具 | 作用 | 使用条件 |
 |------|------|------|
-| `mmx_generate_image` | 按文字描述画图，支持比例、角色参考等；图片先存到本地再发送 | 所有人 |
-| `mmx_generate_video` | 按文字描述（可加首尾帧）生成视频，等生成完再存到本地发送 | 所有人 |
-| `mmx_video_task_get` | 查询视频任务的进度 | 所有人 |
+| `mmx_generate_image` | 后台按文字描述画图，支持比例、角色参考等；图片先存到本地再发送 | 所有人 |
+| `mmx_generate_video` | 默认等视频生成完再下载；`noWait=true` 只提交并返回 MiniMax 任务 ID | 所有人 |
+| `mmx_video_task_get` | 查询一次 MiniMax 视频任务进度 | 所有人 |
+| `mmx_video_task_wait` | 在后台等待已提交的 MiniMax 视频并下载，不重新生成 | 所有人 |
 | `mmx_video_download` | 用 V1 文件 ID 或 H3 视频直链下载到本地 | 所有人 |
 | `mmx_file_upload` | 把插件数据目录或 AstrBot 临时目录里的文件传到 MiniMax 存储 | 仅管理员 |
 | `mmx_file_list` | 列出已传到 MiniMax 存储的文件 | 仅管理员 |
@@ -60,10 +61,12 @@ AI 在对话中可以自动调用下面 17 个工具。
 | `mmx_check_quota` | 查询 API 剩余额度 | 所有人 |
 | `mmx_search_images` | 搜图：找真实的网络图片并存到本地 | 建议登录¹ |
 | `mmx_image_reverse_search` | 以图搜图：找图片出处和相似网页，返回前 3 条 | 建议登录¹ |
-| `mmx_generate_music` | 生成音乐，可带歌词，格式 mp3 或 wav | 建议登录¹ |
-| `mmx_generate_sound_effect` | 生成音效 | 建议登录¹ |
+| `mmx_generate_music` | 在后台生成音乐，可带歌词，格式 mp3 或 wav | 建议登录¹ |
+| `mmx_generate_sound_effect` | 在后台生成音效 | 建议登录¹ |
 
 ¹ 这四项优先使用你 `/mmx login` 登录的账号；没登录时会改用 API Key，但服务器不接受时会提示你先登录。
+
+聊天中的后台工具会先返回 AstrBot 任务编号，完成后由宿主唤醒原会话，AI 可按需发送本地文件。查视频或继续等待时，请传 MiniMax 返回的 `task_id`，不要传 AstrBot 的任务编号。停止本地等待不会撤回已提交的远端生成。
 
 ## 指令用法
 

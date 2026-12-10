@@ -169,12 +169,12 @@ class SpeechSynthesizeTool(FunctionTool):
             )
 
         # 保存音频文件（缓存目录，由 AstrBot 统一管理）
-        import time
+        import uuid
         from pathlib import Path
 
         out_path = str(
             Path(self._cache_dir)
-            / f"mmx_speech_{int(time.time() * 1000)}.{audio_format}"
+            / f"mmx_speech_{uuid.uuid4().hex}.{audio_format}"
         )
 
         try:

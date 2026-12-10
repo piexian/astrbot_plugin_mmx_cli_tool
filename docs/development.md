@@ -34,7 +34,7 @@
         v                         v                              v
  [入口层] main.py::Main                                mmx/web_api.py::MCodeWebAPI
           /mmx 指令处理器 + mmx/direct_command_args     18 条路由，直接调用 Main 持有的对象
-          17 个 FunctionTool (tools/)                             |
+          18 个 FunctionTool (tools/)                             |
         +-------------------------+------------------------------+
                                   v
  [封装层] mmx/apis/*.py  mmx/files.py     ImageAPI VideoAPI SpeechAPI QuotaAPI ...
@@ -55,9 +55,9 @@
 
 `main.py::Main` 的生命周期：
 
-- `__init__`：读配置；建数据目录和 `MiniMaxClient`（无 Key 用空串，1 个 Key 为固定 Key，多于 1 个用 `KeyPool`）；创建全部封装对象和 17 个工具并 `context.add_llm_tools(*self._tools)`。
+- `__init__`：读配置；建数据目录和 `MiniMaxClient`（无 Key 用空串，1 个 Key 为固定 Key，多于 1 个用 `KeyPool`）；创建全部封装对象和 18 个工具并 `context.add_llm_tools(*self._tools)`。
 - `initialize`：同步登录 Key、工作台路由和供应商，调用 `context.service.provide((MiniMaxProtocol, self._service))`，按配置启动后台任务并更新业务就绪状态。宿主在初始化成功后发布服务。
-- `terminate`：宿主先撤销服务句柄；插件立即拒收新调用，唤醒等待 Key 的调用者，取消并排空在途业务，再清理供应商、工作台和客户端。重复卸载等待同一个清理任务。
+- `terminate`：宿主撤销服务句柄后，插件立即拒收新调用，唤醒等待 Key 的调用者，取消并排空本实例的业务和后台媒体调用。签到、Key 池额度刷新和工作台 OAuth 轮询也会取消并等待退出，然后才关闭客户端。重复卸载等待同一个清理任务。
 
 `mmx/` 模块表（`mmx/__init__.py` 只做导出）：
 
@@ -100,9 +100,10 @@
 |------|------|
 | `tools/schema.py` | 工具参数 schema 的构造与校验辅助 |
 | `tools/result.py` | `tool_result`：工具返回值的类型适配 |
+| `tools/background.py` | `BackgroundMediaTool`：声明原生后台工具，调用范围覆盖生成、轮询和下载 |
 | `tools/image_tools.py` | `GenerateImageTool`（`mmx_generate_image`） |
 | `tools/video_tools.py` | `GenerateVideoTool`（`mmx_generate_video`） |
-| `tools/video_task_tools.py` | `QueryVideoTaskTool`（`mmx_video_task_get`）、`DownloadVideoTool`（`mmx_video_download`） |
+| `tools/video_task_tools.py` | `QueryVideoTaskTool`（`mmx_video_task_get`）、`WaitVideoTaskTool`（`mmx_video_task_wait`）、`DownloadVideoTool`（`mmx_video_download`） |
 | `tools/speech_tools.py` | `SpeechSynthesizeTool`（`mmx_speech_synthesize`）、`ListVoicesTool`（`mmx_speech_voices`） |
 | `tools/transcription_tools.py` | `SpeechTranscribeTool`（`mmx_speech_transcribe`），以及它与指令共用的 `transcribe_event` |
 | `tools/search_tools.py` | `WebSearchTool`（`mmx_web_search`） |
@@ -316,7 +317,9 @@ LLM 工具的 JSON 形态：
 
 注册：
 
-- `Main.__init__` 构造 `self._tools`（17 个）并 `context.add_llm_tools(*self._tools)`。
+- `Main.__init__` 构造 `self._tools`（18 个）并 `context.add_llm_tools(*self._tools)`。
+- 生图、音乐、音效和等待视频使用 `is_background_task=True`。v4.30.4 的权限包装没有复制这个标志；`@filter.on_using_llm_tool()` 会比对选中工具与原工具的 `tool_ref`（来源、插件 ID 和名称），只在本插件的包装上补标。权限检查、后台编号、取消、唤醒和消息投递仍由宿主处理，`send_to_user=False` 时在前台返回结果。
+- `mmx_generate_video(noWait=true)` 返回 MiniMax 远端 ID，`mmx_video_task_wait` 只轮询并下载。两种等待方式共用结果处理，SDK、指令和工作台不自行唤醒 Agent。
 - 封装对象由 `Main` 创建后注入；工具可读目录是 `data_dir` 加 `extra_allowed_dirs`（`allow_astrbot_temp_dir` 开启时为 AstrBot 临时目录），生成物写入 `cache_dir`。
 - 以图搜图工具实例 `Main._reverse_image_tool` 与 `/mmx reverse-image` 共用。
 
@@ -527,6 +530,7 @@ CI（`.github/workflows/tests.yml`）：
 - `tests/test_llm_provider.py::provider_stubs`：补齐 `astrbot.core.provider.*` 与 `anthropic` 的桩并重新导入 `mmx.llm_provider`；`make_fake_context()` 返回带供应商管理器桩的 `(context, config, manager)`。涉及登录、提供商源、对话供应商的测试需要它们（`tests/test_login_api_key.py` 同时用了两者）。
 - HTTP 用 `httpx.MockTransport`，常见写法是 `client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))`。`ImageAPI.save`、`VideoAPI.download`、`SpeechAPI.save`、`VisionAPI` 取 URL 图片会自己创建 `httpx.AsyncClient`，测试里必须打补丁。
 - `tests/native_discovery.py`：在 AstrBot 4.30.4 环境运行 `python -m unittest discover -s tests -p native_discovery.py -v`。用例在临时根目录中检查原生服务的成功发布、失败回滚、消费者注入、卸载和重载，不接入已有实例。
+- `tests/native_background.py`：在同一宿主环境运行 `python -B -m unittest discover -s tests -p native_background.py -v`，检查真实权限包装、后台标志和同名工具隔离。
 - 在装有 AstrBot 的环境运行 `python -B -m unittest discover -s tests -p native_llm_payload.py`，可用本地 HTTP 传输层检查模型覆盖、切区和最终出站 JSON，无需登录。
 
 给新指令或工具写测试：

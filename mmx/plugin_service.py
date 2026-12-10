@@ -154,6 +154,18 @@ class MiniMaxService:
             del self._active[done]
             done.set()
 
+    @contextmanager
+    def _media_operation(self):
+        """让宿主按取消处理卸载中的媒体调用，不发送完成唤醒。"""
+        try:
+            with self._operation():
+                yield
+                self._check_closed()
+        except ServiceError as exc:
+            if exc.code != "service_closed":
+                raise
+            raise asyncio.CancelledError("插件已卸载") from exc
+
     async def wait_ready(self, timeout=None) -> dict:
         with self._operation(cancel_on_close=False):
             _timeout(timeout)

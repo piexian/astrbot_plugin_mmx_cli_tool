@@ -2,7 +2,7 @@
 
 from .image_tools import GenerateImageTool
 from .video_tools import GenerateVideoTool
-from .video_task_tools import QueryVideoTaskTool, DownloadVideoTool
+from .video_task_tools import QueryVideoTaskTool, WaitVideoTaskTool, DownloadVideoTool
 from .search_tools import WebSearchTool
 from .vision_tools import DescribeImageTool
 from .quota_tools import CheckQuotaTool
@@ -17,6 +17,7 @@ __all__ = [
     "GenerateImageTool",
     "GenerateVideoTool",
     "QueryVideoTaskTool",
+    "WaitVideoTaskTool",
     "DownloadVideoTool",
     "WebSearchTool",
     "DescribeImageTool",

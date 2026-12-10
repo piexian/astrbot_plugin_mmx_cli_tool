@@ -37,6 +37,7 @@ from .quota_usage import (
     quota_window_label,
 )
 from .runtime_logs import RuntimeLogHub
+from .lifecycle import cancel_tasks
 from .utils import resolve_data_path
 
 PLUGIN_NAME = "astrbot_plugin_mmx_cli_tool"
@@ -457,7 +458,7 @@ class MCodeWebAPI:
                 api for api in registered if (api[0], tuple(api[2])) not in owned
             ]
         self._registered.clear()
-        self._cancel_login_sessions()
+        await self.cancel_login_sessions()
 
     # ---------------------------------------------------------------- 通用封装
 
@@ -1045,27 +1046,29 @@ class MCodeWebAPI:
 
     # ---------------------------------------------------------------- OAuth
 
-    def _cancel_login_sessions(self) -> None:
-        for session in self._login_sessions.values():
-            if session.task is not None and not session.task.done():
-                session.task.cancel()
-        self._login_sessions.clear()
-
-    def _prune_login_sessions(self) -> None:
+    async def cancel_login_sessions(self, *, expired_only: bool = False) -> None:
         deadline = time.time() - LOGIN_SESSION_GRACE_SECONDS
-        expired = [
-            key
-            for key, session in self._login_sessions.items()
-            if session.expires_at < deadline
-        ]
-        for key in expired:
-            session = self._login_sessions.pop(key)
-            if session.task is not None and not session.task.done():
-                session.task.cancel()
+        sessions = tuple(
+            session for session in self._login_sessions.values()
+            if not expired_only or session.expires_at < deadline
+        )
+        for session in sessions:
+            session.status = "cancelled"
+        await cancel_tasks(*(session.task for session in sessions))
+        for session in sessions:
+            self._login_sessions.pop(session.session_id, None)
 
-    async def _poll_login(self, session: LoginSession) -> None:
+    async def _poll_login(self, session: LoginSession, generation: int) -> None:
         plugin = self._plugin
         command = f"OAuth.poll({session.region})"
+
+        def active() -> bool:
+            return (
+                session.status == "pending"
+                and not self._closed
+                and plugin._login_is_current(generation)
+            )
+
         try:
             token = await plugin._oauth.poll_device_token(
                 session.auth, session.region, max_wait=session.auth.expires_in
@@ -1092,6 +1095,8 @@ class MCodeWebAPI:
                 source="oauth", level="error", command=command, detail=session.message
             )
             return
+        if not active():
+            return
         plugin._token_store.save(token)
         # 与 /mmx login 命令路径一致：登录后按开关同步提供商源与默认模型
         # （请求区域由 Provider 实例跟随登录态，无需写入源配置）。
@@ -1099,10 +1104,14 @@ class MCodeWebAPI:
             await plugin._sync_provider_source()
         except Exception as exc:  # noqa: BLE001 - 登录已成功，源初始化失败仅记录
             logger.warning(f"[mmx-web] 登录后初始化 LLM 提供商源失败: {exc}")
+        if not active():
+            return
         try:
             await plugin._sync_login_key(refetch=True)
         except Exception as exc:  # noqa: BLE001 - 登录已成功，获取 Key 失败仅记录
             logger.warning(f"[mmx-web] 登录后获取开放平台 API Key 失败: {exc}")
+        if not active():
+            return
         session.status = "authorized"
         session.token_expires_at = int(token.expires_at)
         session.message = "授权完成，已保存登录凭据"
@@ -1113,11 +1122,18 @@ class MCodeWebAPI:
             detail=f"{OAUTH_CLIENT_ID} 设备授权完成，Matrix 工具已切换到 OAuth 凭据",
         )
 
+    def _check_login_start(self, generation: int) -> None:
+        if self._closed or not self._plugin._login_is_current(generation):
+            raise BridgeError("本次登录已取消，请重新发起授权", 409)
+
     async def _oauth_start_payload(self) -> dict[str, Any]:
         plugin = self._plugin
+        generation = plugin._login_generation
         region = self._region((await self._body()).get("region"))
+        await self.cancel_login_sessions(expired_only=True)
+        self._check_login_start(generation)
         auth = await plugin._oauth.start_device_authorization(region)
-        self._prune_login_sessions()
+        self._check_login_start(generation)
         session_id = uuid.uuid4().hex
         session = LoginSession(
             session_id=session_id,
@@ -1126,7 +1142,7 @@ class MCodeWebAPI:
             expires_at=time.time() + max(60.0, float(auth.expires_in)),
             message="等待用户在 MiniMax 账号页完成授权",
         )
-        session.task = asyncio.create_task(self._poll_login(session))
+        session.task = asyncio.create_task(self._poll_login(session, generation))
         self._login_sessions[session_id] = session
         return {
             "session_id": session_id,
@@ -1140,9 +1156,9 @@ class MCodeWebAPI:
 
     async def _oauth_poll_payload(self) -> dict[str, Any]:
         session_id = _text(request.query.get("session_id"), 128)
-        self._prune_login_sessions()
+        await self.cancel_login_sessions(expired_only=True)
         session = self._login_sessions.get(session_id)
-        if session is None:
+        if session is None or session.status == "cancelled":
             raise BridgeError("授权会话不存在或已结束，请重新发起登录", 404)
         return {
             "session_id": session.session_id,
@@ -1153,14 +1169,7 @@ class MCodeWebAPI:
         }
 
     async def _oauth_logout_payload(self) -> dict[str, Any]:
-        plugin = self._plugin
-        token = plugin._token_store.load()
-        if token:
-            await plugin._oauth.revoke(token.refresh_token, token.region)
-            plugin._token_store.clear()
-        plugin._api_key_store.clear()
-        await plugin._sync_login_key()
-        self._cancel_login_sessions()
+        await self._plugin._logout()
         return {"ok": True}
 
     async def _handle_oauth_start(self) -> Any:

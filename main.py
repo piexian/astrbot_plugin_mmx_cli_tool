@@ -19,10 +19,11 @@ from pathlib import Path
 
 import httpx
 
-from astrbot.api import AstrBotConfig, logger, star
+from astrbot.api import AstrBotConfig, FunctionTool, logger, star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.core.message import components as Comp
 from astrbot.core.message.components import Record, Video
+from astrbot.core.resource_settings import tool_ref
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from astrbot.api.util import SessionController, session_waiter
@@ -58,6 +59,7 @@ from .mmx.direct_command_args import (
 from .mmx.endpoints import REGIONS
 from .mmx.errors import ErrorCategory, MiniMaxError, friendly_message
 from .mmx.keypool import KeyPool, unique_keys
+from .mmx.lifecycle import cancel_tasks
 from .mmx.quota_usage import (
     format_quota_reset_time,
     format_quota_usage,
@@ -75,6 +77,7 @@ from .tools import (
     GenerateImageTool,
     GenerateVideoTool,
     QueryVideoTaskTool,
+    WaitVideoTaskTool,
     DownloadVideoTool,
     WebSearchTool,
     DescribeImageTool,
@@ -289,6 +292,7 @@ class Main(star.Star):
         )
         self._matrix_media = MatrixMediaClient(self._matrix)
         self._login_sessions: set[str] = set()
+        self._login_generation = 0
         self._refresh_lock = asyncio.Lock()
 
         # MiniMax Code 账户（签到/积分/余量）与 LLM Provider
@@ -357,10 +361,12 @@ class Main(star.Star):
         self._web_api: MCodeWebAPI | None = None
 
         # 注册 LLM 工具
+        media_operation = self._service._media_operation
         self._tools = [
             GenerateImageTool(
                 self._image,
                 cache_dir=_cache_dir,
+                operation=media_operation,
             ),
             GenerateVideoTool(
                 self._video,
@@ -371,6 +377,10 @@ class Main(star.Star):
                 extra_allowed_dirs=_extra_dirs,
             ),
             QueryVideoTaskTool(self._video),
+            WaitVideoTaskTool(
+                self._video, self._video_poll_interval, self._video_timeout, _cache_dir,
+                operation=media_operation,
+            ),
             DownloadVideoTool(self._video, _data_dir, cache_dir=_cache_dir),
             WebSearchTool(self._search),
             DescribeImageTool(self._vision, _data_dir, extra_allowed_dirs=_extra_dirs),
@@ -389,15 +399,29 @@ class Main(star.Star):
             DeleteFileTool(self._files),
             SearchImagesTool(self._matrix, self._matrix_media, _cache_dir),
             self._reverse_image_tool,
-            GenerateMusicTool(self._matrix, self._matrix_media, _cache_dir),
-            GenerateSoundEffectTool(self._matrix, self._matrix_media, _cache_dir),
+            GenerateMusicTool(self._matrix, self._matrix_media, _cache_dir, operation=media_operation),
+            GenerateSoundEffectTool(self._matrix, self._matrix_media, _cache_dir, operation=media_operation),
         ]
         context.add_llm_tools(*self._tools)
+        self._background_tools = {t.name: t for t in self._tools if t.is_background_task}
+
+    @filter.on_using_llm_tool()
+    async def mark_background_media(
+        self, event: AstrMessageEvent, tool: FunctionTool, tool_args: dict | None
+    ) -> None:
+        """按资源归属为宿主选中的权限包装补回后台标志。"""
+        original = self._background_tools.get(tool.name)
+        if original is None:
+            return
+        ref = tool_ref(tool)
+        if ref.source == "plugin" and ref.name == tool.name and ref == tool_ref(original):
+            tool.is_background_task = True
 
     async def initialize(self) -> None:
         self._service._check_closed()
         # 先按登录账号补全 API Key，就绪状态才能反映真实可用性
         await self._sync_login_key()
+        self._service._check_closed()
         self._web_api = MCodeWebAPI(self)
         self._web_api.register()
         try:
@@ -428,6 +452,7 @@ class Main(star.Star):
         except Exception as e:
             logger.warning(f"[mmx] LLM 运行时来源绑定失败: {e}")
         await self._sync_provider_source()
+        self._service._check_closed()
         self.context.service.provide((MiniMaxProtocol, self._service))
         if self._auto_signin_enabled:
             self._auto_signin_task = asyncio.create_task(self._auto_signin_loop())
@@ -438,6 +463,7 @@ class Main(star.Star):
     async def terminate(self) -> None:
         if self._terminate_task is None:
             self._service._begin_close()
+            self._started = False
             self._terminate_task = asyncio.create_task(self._terminate())
         await asyncio.shield(self._terminate_task)
 
@@ -447,16 +473,16 @@ class Main(star.Star):
             cleanup.push_async_callback(self._client.close)
             cleanup.push_async_callback(self._matrix_media.close)
             cleanup.push_async_callback(self._oauth.close)
+            if self._web_api is not None:
+                cleanup.push_async_callback(self._web_api.close)
             cleanup.push_async_callback(self._stop_integrations)
             await self._service._drain()
 
     async def _stop_integrations(self) -> None:
-        if self._auto_signin_task is not None:
-            self._auto_signin_task.cancel()
-            self._auto_signin_task = None
-        if self._key_quota_task is not None:
-            self._key_quota_task.cancel()
-            self._key_quota_task = None
+        await cancel_tasks(self._auto_signin_task, self._key_quota_task)
+        self._auto_signin_task = self._key_quota_task = None
+        if self._web_api is not None:
+            await self._web_api.cancel_login_sessions()
         await self._unregister_llm_provider()  # 仅回退路径的运行时实例需要注销
         await self._sweep_native_provider_instances()
         try:
@@ -474,8 +500,6 @@ class Main(star.Star):
                 logger.info("[mmx] 已注销 MiniMax Code 供应商适配器")
             except Exception as e:
                 logger.warning(f"[mmx] 注销 MiniMax Code 供应商适配器失败: {e}")
-        if self._web_api is not None:
-            await self._web_api.close()
 
     @asynccontextmanager
     async def _matrix_login(self) -> AsyncIterator[bool]:
@@ -558,6 +582,7 @@ class Main(star.Star):
         Key 按登录 epoch 持久化一次；重新登录（epoch 变化）或 refetch 时重新获取，
         区域跟随登录。返回当前是否有可用的开放平台 Key。
         """
+        generation = self._login_generation
         self._ensure_token_login_epoch()
         token = self._token_store.load()
         key = ""
@@ -571,7 +596,12 @@ class Main(star.Star):
                 except (MiniMaxError, httpx.HTTPError) as e:
                     # 网络故障同样只记录：启动期不能因账户接口不可达而中断插件初始化
                     logger.warning(f"[mmx] 获取登录账号的开放平台 API Key 失败: {e}")
-                else:
+                if (
+                    not self._login_is_current(generation)
+                    or self._load_matrix_login(token.login_epoch) is None
+                ):
+                    return self._has_open_key()
+                if key:
                     self._api_key_store.save(token.login_epoch, key)
 
         keys = unique_keys([*self._static_keys, key])
@@ -1075,6 +1105,7 @@ class Main(star.Star):
 
     async def _run_login_flow(self, event: AstrMessageEvent):
         """两阶段登录：1) 会话内选择区域；2) 设备授权 + 自动轮询绑定。"""
+        generation = self._login_generation
         yield event.plain_result(
             "请选择 MiniMax 账号服务区域：\n"
             "1. 国内站 (cn) - https://account.minimax.cn\n"
@@ -1115,6 +1146,9 @@ class Main(star.Star):
             yield event.plain_result("已取消登录。")
             return
 
+        if not self._login_is_current(generation):
+            yield event.plain_result("本次登录已取消。")
+            return
         try:
             auth_info = await self._oauth.start_device_authorization(region)
         except OAuthError as e:
@@ -1127,6 +1161,9 @@ class Main(star.Star):
             f"⏳ 有效期：{max(1, auth_info.expires_in // 60)} 分钟\n"
             "授权完成后，Bot 将自动完成登录绑定。"
         )
+        if not self._login_is_current(generation):
+            yield event.plain_result("本次登录已取消。")
+            return
         try:
             token = await self._oauth.poll_device_token(auth_info, region, max_wait=600)
         except OAuthError as e:
@@ -1137,11 +1174,18 @@ class Main(star.Star):
             else:
                 yield event.plain_result(f"登录失败: {e}")
             return
+        if not self._login_is_current(generation):
+            yield event.plain_result("本次登录已取消。")
+            return
         self._token_store.save(token)
         has_key = await self._sync_login_key(refetch=True)
         from .mmx.llm_provider import DEFAULT_MODELS
 
-        await self._sync_provider_source()
+        if self._login_is_current(generation):
+            await self._sync_provider_source()
+        if not self._login_is_current(generation):
+            yield event.plain_result("本次登录已取消。")
+            return
         state = self._provider_source_state
         if state == "user_managed":
             extra = (
@@ -1173,18 +1217,29 @@ class Main(star.Star):
             + self._login_key_notice(has_key)
         )
 
+    def _login_is_current(self, generation: int) -> bool:
+        return self._terminate_task is None and generation == self._login_generation
+
+    async def _logout(self) -> bool:
+        self._login_generation += 1
+        token = self._token_store.load()
+        self._token_store.clear()
+        self._api_key_store.clear()
+        await self._sync_login_key()
+        if self._web_api is not None:
+            await self._web_api.cancel_login_sessions()
+        if token is None:
+            return False
+        await self._oauth.revoke(token.refresh_token, token.region)
+        return True
+
     @filter.permission_type(filter.PermissionType.ADMIN)
     @mmx_group.command("logout")
     async def mmx_logout(self, event: AstrMessageEvent):
         """退出 MiniMax 账号登录并清除本地 Token。"""
-        token = self._token_store.load()
-        if not token:
+        if not await self._logout():
             yield event.plain_result("当前未登录 MiniMax 账号。")
             return
-        await self._oauth.revoke(token.refresh_token, token.region)
-        self._token_store.clear()
-        self._api_key_store.clear()
-        await self._sync_login_key()
         await self._unregister_llm_provider()
         yield event.plain_result(
             "已退出 MiniMax 账号登录。\n"
@@ -1430,7 +1485,7 @@ class Main(star.Star):
             yield event.plain_result(f"音乐生成失败: {e}")
             return
         async for result in self._deliver_audio(
-            event, item, f"mmx_music_{int(_time.time() * 1000)}.{args.audio_format}"
+            event, item, f"mmx_music_{uuid.uuid4().hex}.{args.audio_format}"
         ):
             yield result
 
@@ -1452,7 +1507,7 @@ class Main(star.Star):
             yield event.plain_result(f"音效生成失败: {e}")
             return
         async for result in self._deliver_audio(
-            event, item, f"mmx_sfx_{int(_time.time() * 1000)}.mp3"
+            event, item, f"mmx_sfx_{uuid.uuid4().hex}.mp3"
         ):
             yield result
 
@@ -1572,7 +1627,7 @@ class Main(star.Star):
 
         out_path = (
             self._cache_dir
-            / f"mmx_speech_{int(_time.time() * 1000)}.{args.audio_format}"
+            / f"mmx_speech_{uuid.uuid4().hex}.{args.audio_format}"
         )
         try:
             saved_path = await self._speech.save(result, str(out_path))

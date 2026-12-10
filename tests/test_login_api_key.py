@@ -330,6 +330,29 @@ class LoginKeyCommandTests(LoginKeyTestCase):
         self.assertIn("未能自动获取 API Key", reply)
         self.assertIn("填写 api_key", reply)
 
+    async def test_web_logout_while_chat_login_fetches_key(self):
+        await self.plugin.initialize()
+        fetching, release = asyncio.Event(), asyncio.Event()
+
+        async def late_key():
+            fetching.set()
+            await release.wait()
+            return KEY_1
+
+        self.plugin._account.fetch_api_key.side_effect = late_key
+        self.plugin._oauth.revoke = AsyncMock()
+        login = asyncio.create_task(self.run_login_flow(self.plugin))
+        try:
+            await asyncio.wait_for(fetching.wait(), 3)
+            await self.plugin._web_api._oauth_logout_payload()
+        finally:
+            release.set()
+        self.assertIn("取消", await login)
+        self.assertIsNone(self.plugin._token_store.load())
+        self.assertEqual("", self.plugin._api_key_store.load("epoch-1"))
+        self.assertEqual("", self.plugin._client.api_key)
+        self.plugin._sync_provider_source.assert_not_awaited()
+
     async def test_login_always_refetches_even_with_stored_key(self):
         self.login(epoch="epoch-1", region="global")
         self.plugin._api_key_store.save("epoch-1", KEY_2)

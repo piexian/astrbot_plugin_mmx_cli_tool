@@ -118,6 +118,8 @@
 - 直接指令不能指定保存位置：图片的 `--out`、`--out-dir`、`--out-prefix`，语音合成的 `--text-file`、`--out`、`--stream`，视频的 `--download`，写了都会被拒绝并给出原因（插件会自动保存并发送结果，不需要这些参数）。
 - 唯一能写文件的参数是 `/mmx speech transcribe --out`：只能写到插件数据目录里，写法是相对路径，不允许绝对路径、带冒号的路径（包括网址和 Windows 盘符）、含 `..` 的路径，也不能是目录；中间的文件夹会自动创建。
 
+AI 调用生图、音乐、音效或视频等待工具时，AstrBot 可以在后台运行并在完成后唤醒原会话。若调用方设置 `send_to_user=False`，结果会直接返回给调用方。`/mmx` 指令、工作台和插件间服务调用都不会触发这种唤醒。
+
 ## 指令速查表
 
 | 指令 | 作用 | 权限 | 凭据 | 对应 LLM 工具 |
@@ -127,7 +129,7 @@
 | `/mmx signin` | 领取今天的 MiniMax Code 签到积分 | 管理员 | 需登录 | 无 |
 | `/mmx usage` | 查看积分、套餐余量和签到进度 | 管理员 | 需登录 | 无 |
 | `/mmx image` | 按文字描述生成图片 | 所有人 | 需要 API Key 或登录 | `mmx_generate_image` |
-| `/mmx video` | 按文字描述（可加首尾帧或角色参考图）生成视频 | 所有人 | 需要 API Key 或登录 | `mmx_generate_video`（查进度、下载用 `mmx_video_task_get`、`mmx_video_download`） |
+| `/mmx video` | 按文字描述（可加首尾帧或角色参考图）生成视频 | 所有人 | 需要 API Key 或登录 | `mmx_generate_video`、`mmx_video_task_get`、`mmx_video_task_wait`、`mmx_video_download` |
 | `/mmx speech` | 文字转语音 | 所有人 | 需要 API Key 或登录 | `mmx_speech_synthesize`（查音色用 `mmx_speech_voices`） |
 | `/mmx speech transcribe`（也可写 `recognize`） | 语音转文字，可出字幕 | 所有人 | 需要 API Key 或登录 | `mmx_speech_transcribe` |
 | `/mmx music` | 生成音乐，可带歌词 | 所有人 | 优先登录，没登录用 API Key | `mmx_generate_music` |
@@ -338,10 +340,11 @@ H3 视频模型以当前开放平台的区域为准。表中后缀接在 `MiniMa
 - 多模态参考默认使用 `adaptive`，但 Lite 和 NC 必须用具体比例，省略时插件发送 `16:9`。这两个模型使用首帧或尾帧时仍按 `adaptive` 处理。
 - 当前区域不支持的 H3 模型、分辨率或时长会在提交前报错，不会改走 V1。
 - 等待时间上限是配置项 `video_timeout`（默认 `600` 秒）。超时只是不再等，视频仍在 MiniMax 后台生成，机器人会告诉你任务编号 `task_id`，并提示前往 MiniMax 控制台查看。
-- 拿到 `task_id` 后，可以让 AI 用 `mmx_video_task_get` 查询，并传入生成时的模型名。一般默认模型可以省略；如果生成结果中的 `model` 是空字符串，查询时也传空字符串以使用 V1。
+- `mmx_generate_video` 默认在当前调用内等待并下载，`noWait=true` 只返回 MiniMax 的 `task_id` 和 `model`。把这个远端 ID 作为 `taskId` 传给 `mmx_video_task_get` 可查一次进度，传给 `mmx_video_task_wait` 则会等待并下载，不会再次提交。不要传 AstrBot 的后台任务编号。
+- 查询和等待都可以传生成结果中的 `model`：省略时用普通默认模型，显式 `""` 则走 V1。等待工具的 `pollInterval` 是正整数秒，省略时用 `video_poll_interval`。取消本地等待不会取消 MiniMax 远端任务。
 - 插件先把视频下载到 AstrBot 临时目录再发送。H3 直接下载查询返回的 `video_url`，下载失败时改发直链；V1 用 `file_id` 下载。
 
-**对应 LLM 工具**：`mmx_generate_video`、`mmx_video_task_get`、`mmx_video_download`。生成工具参数为 `prompt`、`model`、`firstFrame`、`lastFrame`、`subjectImage`、`callbackUrl`、`noWait`、`pollInterval`、`duration`、`resolution`、`ratio`。H3 还接受 `referenceImages`（最多 9 张）、`referenceVideos`（最多 3 个）、`referenceAudios`（最多 3 个，需配合参考图或视频）。工具的图片参数必须写值，不会自动取消息里的图片。
+**对应 LLM 工具**：`mmx_generate_video`、`mmx_video_task_get`、`mmx_video_task_wait`、`mmx_video_download`。生成工具参数为 `prompt`、`model`、`firstFrame`、`lastFrame`、`subjectImage`、`callbackUrl`、`noWait`、`pollInterval`、`duration`、`resolution`、`ratio`。H3 还接受 `referenceImages`（最多 9 张）、`referenceVideos`（最多 3 个）、`referenceAudios`（最多 3 个，需配合参考图或视频）。工具的图片参数必须写值，不会自动取消息里的图片。
 
 ## /mmx speech
 

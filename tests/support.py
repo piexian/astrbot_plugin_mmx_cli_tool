@@ -81,6 +81,8 @@ test_logger = logging.getLogger("mmx-test")
 
 
 class Tool:
+    is_background_task = False
+
     def __init__(self, **kwargs):
         self.__dict__.update(kwargs)
 
@@ -277,6 +279,7 @@ def plugin_modules(root: Path):
         "astrbot", "astrbot.api", "astrbot.api.star", "astrbot.api.event", "astrbot.api.util", "astrbot.core",
         "astrbot.core.agent", "astrbot.core.agent.run_context", "astrbot.core.agent.tool",
         "astrbot.core.astr_agent_context", "astrbot.core.message",
+        "astrbot.core.resource_settings",
         "astrbot.api.web",
         "astrbot.core.message.components", "astrbot.core.utils", "astrbot.core.utils.astrbot_path",
     )
@@ -291,6 +294,7 @@ def plugin_modules(root: Path):
     modules["astrbot.api.event"].AstrMessageEvent = Event
     modules["astrbot.api.event"].filter = SimpleNamespace(
         command_group=command_group, permission_type=decorator,
+        on_using_llm_tool=decorator,
         PermissionType=SimpleNamespace(ADMIN="admin"),
     )
     api_util = modules["astrbot.api.util"]
@@ -299,6 +303,7 @@ def plugin_modules(root: Path):
     api_util.session_waiter = lambda *a, **k: decorator
     modules["astrbot.core.agent.run_context"].ContextWrapper = object
     modules["astrbot.core.agent.tool"].ToolExecResult = str
+    modules["astrbot.core.resource_settings"].tool_ref = lambda tool: tool.resource_ref
     modules["astrbot.core.astr_agent_context"].AstrAgentContext = object
     components = modules["astrbot.core.message.components"]
     components.Record, components.File, components.Reply = Record, File, Reply

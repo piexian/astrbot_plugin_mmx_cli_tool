@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -77,7 +76,7 @@ class GenerateVideoTool(FunctionTool):
                         "Webhook URL for completion notification"
                     ),
                     "noWait": boolean_param(
-                        "Return task_id immediately without waiting for completion."
+                        "Return the MiniMax task_id immediately. Pass it and the returned model to mmx_video_task_wait to finish later."
                     ),
                     "pollInterval": integer_param(
                         "Polling interval in seconds when waiting."
@@ -193,67 +192,59 @@ class GenerateVideoTool(FunctionTool):
                         "task_id": task_id,
                         "model": selected_model,
                         "status": status,
-                        "hint": "使用 mmx_video_task_get 查询进度，model 与生成时相同",
+                        "hint": "用远端 task_id 调用 mmx_video_task_get 查询或 mmx_video_task_wait 等待下载，model 与提交时相同",
                     },
                     ensure_ascii=False,
                 )
             )
 
-        # 同步等待完成
-        try:
-            final = await self._api.wait_for_completion(
-                task_id,
-                poll_interval=poll_interval,
-                timeout=self._video_timeout,
-                model=selected_model,
-            )
-            file_id = final.get("file_id", "")
-            v2_url = final.get("video_url", "")
-            if not file_id and not v2_url:
-                return tool_result(_hint_json("视频任务未返回可下载文件", f"请查询任务 {task_id}"))
-            resp = {
-                "ok": True,
-                "task_id": task_id,
-                "status": final.get("status", "Success"),
-                "file_id": file_id,
-                "video_url": v2_url,
-            }
-            # 先下载到 AstrBot 临时目录，失败才回退远程链接/手动下载
-            saved = None
-            try:
-                safe_task_id = (
-                    task_id
-                    if re.fullmatch(r"[A-Za-z0-9_-]+", str(task_id))
-                    else uuid.uuid4().hex
-                )
-                out_path = Path(self._cache_dir) / f"mmx_video_{safe_task_id}.mp4"
-                saved = await self._api.download(
-                    file_id, str(out_path), video_url=v2_url or None
-                )
-            except Exception as e:
-                logger.warning(f"[mmx] 视频下载到本地失败，仅返回远程信息: {e}")
-            if saved:
-                resp["file_path"] = saved
-                resp["hint"] = (
-                    "视频已保存到本地。发送视频时必须使用 file_path 本地路径，"
-                    "不要使用 video_url 远程链接（接收端可能无法下载）。"
-                )
-            elif v2_url and not file_id:
-                resp["hint"] = "视频已完成，下载链接已返回（V2 直链）"
-            else:
-                resp["hint"] = "使用 mmx_video_download 工具下载视频文件"
-            return tool_result(json.dumps(resp, ensure_ascii=False))
-        except TimeoutError:
-            return tool_result(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "task_id": task_id,
-                        "model": selected_model,
-                        "status": "Processing",
-                        "message": f"视频仍在生成中，task_id={task_id}，请稍后查询",
-                        "hint": "使用 mmx_video_task_get 工具查询进度",
-                    },
-                    ensure_ascii=False,
-                )
-            )
+        return await wait_video_result(
+            self._api, task_id, model=selected_model, poll_interval=poll_interval,
+            timeout=self._video_timeout, cache_dir=self._cache_dir,
+        )
+
+
+async def wait_video_result(
+    api: VideoAPI, task_id: str, *, model: str | None, poll_interval: int,
+    timeout: int, cache_dir: str,
+) -> ToolExecResult:
+    """等待已提交的视频并下载到临时目录。"""
+    try:
+        final = await api.wait_for_completion(
+            task_id, poll_interval=poll_interval, timeout=timeout, model=model
+        )
+    except TimeoutError:
+        return tool_result(json.dumps({
+            "ok": True, "task_id": task_id, "model": model, "status": "Processing",
+            "message": f"视频仍在生成中，task_id={task_id}，请稍后查询",
+            "hint": "使用 mmx_video_task_get 查询进度，或用 mmx_video_task_wait 继续等待",
+        }, ensure_ascii=False))
+
+    file_id = final.get("file_id", "")
+    video_url = final.get("video_url", "")
+    if not file_id and not video_url:
+        return tool_result(_hint_json("视频任务未返回可下载文件", f"请查询任务 {task_id}"))
+    resp = {
+        "ok": True,
+        "task_id": task_id,
+        "status": final.get("status", "Success"),
+        "file_id": file_id,
+        "video_url": video_url,
+    }
+    out_path = Path(cache_dir) / f"mmx_video_{uuid.uuid4().hex}.mp4"
+    try:
+        saved = await api.download(file_id, str(out_path), video_url=video_url or None)
+    except Exception as e:
+        logger.warning(f"[mmx] 视频下载到本地失败，仅返回远程信息: {e}")
+        saved = None
+    if saved:
+        resp["file_path"] = saved
+        resp["hint"] = (
+            "视频已保存到本地。发送视频时必须使用 file_path 本地路径，"
+            "不要使用 video_url 远程链接（接收端可能无法下载）。"
+        )
+    elif video_url and not file_id:
+        resp["hint"] = "视频已完成，下载链接已返回（V2 直链）"
+    else:
+        resp["hint"] = "使用 mmx_video_download 工具下载视频文件"
+    return tool_result(json.dumps(resp, ensure_ascii=False))
