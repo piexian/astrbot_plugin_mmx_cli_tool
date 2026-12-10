@@ -1,42 +1,42 @@
-# 插件协作 API v1
+# MiniMax 插件服务
 
-## 原生发现与生命周期
+## 获取和释放服务
 
-按 metadata 名称发现，不按目录导入内部模块：
+在 AstrBot 4.30.4 及以上版本中，提供方 ID 为 `piexian/astrbot_plugin_mmx_cli_tool`，服务 ID 为 `minimax`。宿主只在插件初始化成功后发布服务，即使还没有配置 MiniMax 凭据，也能取得句柄。
 
 ```python
-meta = context.get_registered_star("astrbot_plugin_mmx_cli_tool")
-if meta is None:
-    raise RuntimeError("missing")
-if not meta.activated:
-    raise RuntimeError("disabled")
-if meta.star_cls is None:
-    raise RuntimeError("no_instance")
-getter = getattr(meta.star_cls, "get_service", None)
-if not callable(getter):
-    raise RuntimeError("unsupported_api")
-service = getter(api_version=1)  # 不兼容版本异常的 code=unsupported_version
-status = service.get_status()
+service = await context.service.require("piexian/astrbot_plugin_mmx_cli_tool", "minimax", timeout=5)
+status = await service.get_status()
 ```
 
-`get_service(api_version: int = 1)` 同次加载返回同一个门面，仅接受真正的整数 `1`（拒绝 `True`）。构造后即可取得；轻量 `initialize()` 完成后，有 Key 为 `ready`，无 Key 为 `unavailable` / `missing_api_key`。消费者不要在自己的 `initialize()` 阻塞等待其他插件，应按需在插件加载/卸载钩子重新绑定。
+`context.service.probe(提供方 ID, 服务 ID)` 立即返回是否已发布。`require` 等待服务出现，`timeout=0` 只查一次；不可用时抛出 `astrbot.api.star.ServiceUnavailableError`。需要跟随重载的消费者可以在自己的 `initialize()` 中调用 `context.service.attach(component)`，由宿主自动注入和移除句柄：
 
-- `get_status() -> dict`：`api_version, instance_id, state, ready, reason`；state 为 `initializing/ready/unavailable/closing/closed`。
-- `capabilities() -> dict`：`api_version=1, features=[...]`。
-- `await wait_ready(timeout=None) -> dict`：成功返回状态快照，超时抛 `TimeoutError`，关闭抛带 `code=service_closed` 的 `RuntimeError` 子类；调用者应显式设置有界超时。
+```python
+from astrbot.api.star import ServiceRequirement, requires_services
 
-状态和能力是纯内存快照，不读文件/KV、不轮转 Key、不联网、不返回凭据或客户端。ready 不保证远端余额、权限、网络或模型可用。能力声明表示实现支持，不表示账号授权。
+@requires_services([ServiceRequirement("minimax", "piexian/astrbot_plugin_mmx_cli_tool", "minimax")])
+class MediaConsumer:
+    async def on_services_ready(self):
+        self.features = (await self.minimax.capabilities())["features"]
 
-features：`image.generate/video.generate/video.tasks/audio.synthesize/audio.transcribe/audio.voices/web.search/image.describe/file.upload/file.list/file.delete/quota.query`。
+    async def on_services_lost(self):
+        self.features = []
+```
 
-卸载开始立即拒收。关闭不可逆，旧服务不能被重新初始化；重载后取得新 `instance_id`。消费者不得关闭共享客户端。卸载会取消已受理的 SDK 调用并等待这些调用退出，不等待消费者后续逻辑。**不代表远端取消或退款**，没有公开 cancel 方法。关闭后仅状态与能力仍可查询。
+- `await get_status()` 返回 `api_version`、`instance_id`、`state`、`ready`、`reason`。`ready` 表示已配置开放平台 Key；没有 Key 时为 `unavailable` / `missing_api_key`。
+- `await capabilities()` 返回 `api_version` 和 `features`。状态和能力都只读内存，不查询账号权限或远端余额。快照中的 `api_version=1` 不参与服务发现。
+- `await wait_ready(timeout=5)` 等待开放平台 Key 可用，返回状态快照；超时抛 `TimeoutError`。仅使用 Matrix 的消费者无需等待 Key。
 
-## 真实业务签名
+卸载时宿主先撤销句柄，包括已绑定的方法；此后查询状态也会抛出 `ServiceUnavailableError`。已经开始的 `wait_ready` 以 `code=service_closed` 退出，其他在途业务会被取消。插件等待这些调用退出后才关闭客户端，本地取消不会撤销已提交的远端任务。重载后重新取得的服务具有新的 `instance_id`。
 
-下列方法均为 async；结果为 JSON 可序列化字典，不会发送消息或唤醒 Agent。
+## 业务方法
+
+完整类型和默认值见[独立契约](../contract/minimax/__init__.pyi)。所有方法都是异步方法，只返回 JSON 数据，不发送聊天消息或唤醒 Agent。
 
 ```python
 generate_image(prompt, *, subject_ref=None, reference_images=..., **options) -> dict
+search_images(query, *, prompt=None, providers=None) -> list[dict]
+reverse_search_image(image) -> list[dict]
 generate_video(prompt, *, subject_image=None, **options) -> dict
 get_video_task(task_id, model=None) -> dict
 wait_video_task(task_id, *, poll_interval=None, timeout=None, model=None) -> dict
@@ -45,6 +45,8 @@ synthesize_speech(text, **options) -> dict
 list_voices() -> dict
 transcribe(file, *, model=None, response_format="json", language=None,
            timestamp_level=None, stream=False, out=None) -> dict
+generate_music(prompt, *, lyrics=None, audio_format="mp3") -> dict
+generate_sound_effect(prompt) -> dict
 search(query) -> dict
 describe_image(image=None, prompt="Describe the image.", file_id=None) -> dict
 get_quota() -> dict
@@ -61,6 +63,10 @@ delete_file(file_id) -> dict
 | generate_video | model, first_frame_image, last_frame_image, subject_reference, callback_url, reference_images, reference_videos, reference_audios, duration, resolution, ratio |
 | synthesize_speech | model, voice（配置默认或 English_expressive_narrator）, speed, volume, pitch, emotion, text_normalization=False, latex_read=False, audio_format="mp3", sample_rate=32000, bitrate=128000, channels=1, language, subtitles=False, pronunciation |
 
+`search_images` 和 `reverse_search_image` 分别返回 Matrix 的检索结果列表和出处列表。反搜接受 HTTP(S) URL 或允许目录内的图片；本地图片检查扩展名后经 OSS 上传。`generate_music`（`mp3` / `wav`）和 `generate_sound_effect` 返回包含 `output_url` 的原始成功项，不下载音频。这四项需要 OAuth 登录，不依赖开放平台 Key；未登录时不会发起上传或计费请求。
+
+Matrix 请求绑定发起时的登录。期间换号或登出，插件不会用其他账号继续本地图片的反搜，也不会用其他账号重试鉴权失败的请求。
+
 图片和语音合成都不自动保存。普通文生图优先走 Matrix；在开放平台，H3 文生图使用 `/v1/images/generations`，编辑使用 `/v1/images/edits`。H3 结果的 `data.image_urls` 或 `data.image_base64` 保留成功项，`meta` 提供 `route`、`total_success`、`failed_items`、`usage` 和 `request_id`。请求超时、失败或部分成功都不重发。
 
 `reference_images` 接受 1–16 个字符串（URL、图片 data URI、`mm_file://` 或允许目录内路径），顺序就是图号。省略表示不编辑，显式传 `[]` 或 `None` 会报错。`model` 或 `default_image_model` 必须为 `MiniMax-H3-Image` 或 `MiniMax-H3-Image-Highspeed`；未指定 H3 时不会自动换模型。`subject_ref` 和旧 `subject_reference` 仍支持 image-01，在 H3 下可作为单图简写；三种入口互斥。输出张数、尺寸和提示词增强的限制见[图片参数表](commands.md#mmx-image)。
@@ -71,10 +77,10 @@ delete_file(file_id) -> dict
 
 ## 输入与输出边界
 
-- 本地图片、音频、上传文件仅可读插件既有数据目录和配置允许的 AstrBot 临时目录，复用既有解析与符号链接约束；不把 SDK 参数当作受信任聊天附件。
+- 本地图片、音频、上传文件仅可读插件既有数据目录和配置允许的 AstrBot 临时目录，复用既有解析与符号链接约束；不把服务参数当作受信任聊天附件。
 - 转写 `file` 不接受手写远端 URL；`out` 必须为插件数据目录内相对路径。字幕/详细 JSON/长文本缺省保存临时目录。结果为 `{ok, response_format, data, file_path?, warning?}`；保存失败保留文字，不重做请求。
 - 视频 `out` 仅允许数据目录内相对文件路径，缺省随机命名保存临时目录。
 - H3 支持单首帧、单尾帧或首尾帧，不支持角色参考。帧输入固定 `adaptive`，不能混用参考媒体。参考图、视频和音频分别传列表，最多 9 张、3 段和 3 段；参考视频/音频仅支持 URL 或 `mm_file://`。
 - `resolution`、`duration`、`ratio` 和多模态参考仅用于 H3。区域能力、默认值及 Lite/NC 的参考比例见[视频参数表](commands.md#mmx-video)。
 - 查询和轮询时，`model=None` 使用普通默认模型；如果首尾帧或角色参考的专属默认模型留空，生成请求不带模型，查询时传 `model=""` 走 V1。
-- 文件 SDK 是受信任插件协作接口，不代替消费者自己的用户权限检查。原命令/Tool 的管理员限制未改变。
+- 调用文件方法的插件负责检查用户权限。原命令和工具的管理员限制不变。

@@ -245,7 +245,7 @@ astrbot_plugin_mmx_cli_tool/
 │   ├── commands.md             # 完整指令与参数说明
 │   ├── development.md          # 技术细节
 │   ├── images/                 # 文档截图
-│   └── plugin-api.md           # 插件协作 SDK 文档
+│   └── plugin-api.md           # 原生服务文档
 ├── .astrbot-plugin/i18n/
 │   └── zh-CN.json              # 中文翻译
 ├── mmx/                        # 核心逻辑
@@ -278,7 +278,7 @@ astrbot_plugin_mmx_cli_tool/
 │   ├── llm_provider.py         # MiniMax Code 对话供应商
 │   ├── canvas_store.py         # 工作台画布存储
 │   ├── web_api.py              # 工作台后端接口
-│   └── plugin_service.py       # 插件协作 SDK 入口
+│   └── plugin_service.py       # 原生服务实现
 ├── tools/                      # 给 AI 调用的工具
 │   ├── image_tools.py          # 图片生成
 │   ├── video_tools.py          # 视频生成
@@ -299,23 +299,20 @@ astrbot_plugin_mmx_cli_tool/
 └── views/mcode_dashboard/      # 工作台前端构建产物
 ```
 
-## 插件协作 SDK v1
+## 插件间调用
 
-通过 `context.get_registered_star("astrbot_plugin_mmx_cli_tool")` 原生发现，在确认注册、启用、实例和接口存在后调用 `meta.star_cls.get_service(api_version=1)`。同次加载返回同一门面，支持本地状态/能力快照、图片/视频/语音/转写/搜索/视觉/文件/额度。
+其他插件可以通过 AstrBot 原生服务调用 MiniMax，无需导入本插件：
 
 ```python
-service = meta.star_cls.get_service(api_version=1)
-await service.wait_ready(timeout=5)  # 不在消费者 initialize 中阻塞等待其他插件
-image = await service.generate_image("a cute cat", aspect_ratio="1:1")
+service = await context.service.require("piexian/astrbot_plugin_mmx_cli_tool", "minimax")
+status = await service.get_status()
 ```
 
-SDK 返回结构化结果，不发送聊天消息、不唤醒 Agent。视频等待超时不取消、不重提生成。卸载后旧门面永久关闭；本地取消不代表远端取消或退款。路径仍受现有目录和符号链接约束，不开放 trusted-local 开关。
-
-完整发现检查、真实签名、结果与错误边界见 [docs/plugin-api.md](docs/plugin-api.md)。
+服务的 21 个异步方法只返回数据，不发送聊天消息。卸载后旧句柄失效。签名、凭据要求和重载用法见[插件服务文档](docs/plugin-api.md)。
 
 ## 开发验证
 
-安装 `requirements.txt` 后运行 `python -m unittest discover -s tests -v`。测试使用 Mock HTTP 和 AstrBot 桩，不需要 API Key，也不替代真实服务及 AstrBot 加载验证。安装 AstrBot 的开发环境可另运行 `python -m unittest discover -s tests -p native_discovery.py -v`，检查真实 Main/Context 原生发现和生命周期；该入口不加入仅依赖 httpx 的离线 CI。
+离线业务测试：`python -m unittest discover -s tests`。在 AstrBot 4.30.4 开发环境中另运行 `python -m unittest discover -s tests -p native_discovery.py -v`，验证服务注册、消费者绑定和卸载失效。两项测试都不需要真实账号。
 
 ## 更新日志
 

@@ -9,12 +9,11 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
-from support import Component, Event, plugin_modules
+from support import Component, Event, WebApiContext, plugin_modules
 
 H3 = "MiniMax-H3-Image"
 FAST = "MiniMax-H3-Image-Highspeed"
@@ -39,22 +38,21 @@ class H3ImageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         main, _ = self.enterContext(plugin_modules(self.root))
-        registered = []
+        context = WebApiContext()
         self.plugin = main.Main(
-            SimpleNamespace(add_llm_tools=lambda *tools: registered.extend(tools)),
+            context,
             {"api_key": ["offline-placeholder"], "default_image_model": FAST},
         )
         self.addAsyncCleanup(self.plugin.terminate)
         self.tool = next(
-            tool for tool in registered if tool.name == "mmx_generate_image"
+            tool for tool in context.llm_tools if tool.name == "mmx_generate_image"
         )
         self.api = self.plugin._image
-        self.sdk = self.plugin.get_service()
         self.inputs = importlib.import_module(
             "astrbot_plugin_mmx_cli_tool.mmx.image_inputs"
         )
         self.api_error = main.MiniMaxError
-        self.api._matrix_enabled = AsyncMock(return_value=True)
+        self.api._matrix_login = Mock(wraps=self.api._matrix_login)
         self.matrix = self.plugin._matrix.image_synthesize = AsyncMock(
             side_effect=AssertionError("unexpected Matrix generation")
         )
@@ -72,6 +70,12 @@ class H3ImageTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(respond)
         )
         await self.plugin.initialize()
+        self.plugin._token_store.save(
+            main.OAuthToken(
+                "offline-image", "offline-refresh", expires_at=9e9, login_epoch="image-tests"
+            )
+        )
+        self.sdk = self.plugin._service
         self.local = self.plugin._plugin_data_dir / "tiny.png"
         self.local.write_bytes(base64.b64decode(SAMPLES[".png"]))
 
@@ -127,7 +131,7 @@ class H3ImageTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual({"generated_images": 1}, result["meta"]["usage"])
         self.assertEqual("example-request", result["meta"]["request_id"])
-        self.api._matrix_enabled.assert_not_awaited()
+        self.api._matrix_login.assert_not_called()
 
     async def test_command_and_tool_submit_edits_and_deliver_local_files(self):
         cache_image = self.plugin._cache_dir / "cached.png"

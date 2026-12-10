@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -18,10 +19,11 @@ from mmx.matrix import MatrixAPI
 
 
 def _enabled(value: bool):
-    async def predicate() -> bool:
-        return value
+    @asynccontextmanager
+    async def login():
+        yield value
 
-    return predicate
+    return login
 
 
 class _FakeMatrix:

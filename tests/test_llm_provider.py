@@ -17,7 +17,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from support import plugin_modules, test_logger
+from support import ServiceRecorder, plugin_modules, test_logger
 
 
 def catalog_transport(llm_provider, handler):
@@ -1275,6 +1275,7 @@ def make_fake_context(provider_insts=None, *, provider_module=None):
     # 与真实 AstrBot 相同：管理器与配置持有同一个列表引用
     config["provider_sources"] = manager.provider_sources_config
     context = SimpleNamespace(
+        service=ServiceRecorder(),
         add_llm_tools=lambda *a, **k: None,
         register_web_api=lambda *a, **k: None,
         provider_manager=manager,

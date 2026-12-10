@@ -1,4 +1,4 @@
-"""Offline SDK contracts through real Main, facade, APIs and shared registry."""
+"""MiniMax 原生服务的业务契约，通过真实 Main 和离线 HTTP 传输验证。"""
 
 from __future__ import annotations
 
@@ -7,12 +7,11 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from support import plugin_modules
+from support import WebApiContext, plugin_modules
 from test_keypool import swap_transport
 
 
@@ -22,8 +21,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.main, _ = self.enterContext(plugin_modules(self.root))
-        self.tools = []
-        self.context = SimpleNamespace(add_llm_tools=lambda *t: self.tools.extend(t))
+        self.context = WebApiContext()
         self.plugin = self.main.Main(
             self.context,
             {
@@ -35,7 +33,6 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.addAsyncCleanup(self.plugin.terminate)
-        self.service = self.plugin.get_service()
         self.calls = []
         self.gate = None
         self.error = None
@@ -83,6 +80,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(respond)
         )
         await self.plugin.initialize()
+        self.service = self.plugin._service
         self.audio = self.plugin._plugin_data_dir / "audio.mp3"
         self.audio.write_bytes(b"audio")
 
@@ -99,22 +97,20 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
         return Check()
 
-    async def test_version_identity_and_snapshot(self):
-        self.assertIs(self.service, self.plugin.get_service(1))
-        for version in (True, False, "1", 1.0, 2, None):
-            with self.assert_code("unsupported_version"):
-                self.plugin.get_service(version)
-        status = self.service.get_status()
+    async def test_registration_and_local_snapshots(self):
+        self.assertEqual(
+            [(self.main.MiniMaxProtocol, self.service)], self.context.service.registrations
+        )
+        status = await self.service.get_status()
         self.assertEqual("ready", status["state"])
         self.assertTrue(status["instance_id"])
         self.assertEqual(status, await self.service.wait_ready(0))
         status["state"] = "closed"
-        cap = self.service.capabilities()
+        cap = await self.service.capabilities()
         self.assertEqual(16, len(cap["features"]))
         cap["features"].clear()
-        self.assertEqual(16, len(self.service.capabilities()["features"]))
-        self.assertEqual("ready", self.service.get_status()["state"])
-        self.assertEqual(17, len(self.tools))
+        self.assertEqual(16, len((await self.service.capabilities())["features"]))
+        self.assertEqual("ready", (await self.service.get_status())["state"])
         for name in ("client", "store", "config", "close", "cancel_task"):
             self.assertFalse(hasattr(self.service, name))
 
@@ -131,20 +127,20 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.main, "MiniMaxClient", side_effect=forbidden),
         ):
             for _ in range(3):
-                self.assertTrue(self.service.get_status()["ready"])
-                self.service.capabilities()
+                self.assertTrue((await self.service.get_status())["ready"])
+                await self.service.capabilities()
             self.assertTrue((await self.service.wait_ready(0))["ready"])
         self.assertEqual([], self.calls)
 
     async def test_initializing_missing_key_and_close_priority(self):
         other = self.main.Main(self.context, {"api_key": []})
         self.addAsyncCleanup(other.terminate)
-        svc = other.get_service()
-        self.assertEqual("initializing", svc.get_status()["state"])
+        svc = other._service
+        self.assertEqual("initializing", (await svc.get_status())["state"])
         with self.assertRaises(TimeoutError):
             await svc.wait_ready(0)
         await other.initialize()
-        self.assertEqual("missing_api_key", svc.get_status()["reason"])
+        self.assertEqual("missing_api_key", (await svc.get_status())["reason"])
         with self.assertRaises(TimeoutError):
             await svc.wait_ready(0.001)
         with self.assert_code("not_ready"):
@@ -152,8 +148,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await other.terminate()
         with self.assert_code("service_closed"):
             await svc.wait_ready(0)
-        await other.initialize()
-        self.assertEqual("closed", svc.get_status()["state"])
+        for snapshot in (svc.get_status, svc.capabilities):
+            with self.assert_code("service_closed"):
+                await snapshot()
 
     async def test_close_irreversible_even_cleanup_failure(self):
         close = AsyncMock(side_effect=RuntimeError("cleanup failed"))
@@ -161,8 +158,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._client.close = close
         with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
             await self.plugin.terminate()
-        self.assertEqual("closed", self.service.get_status()["state"])
-        await self.plugin.initialize()
+        self.assertEqual("closed", self.service._state)
+        with self.assert_code("service_closed"):
+            await self.plugin.initialize()
         with self.assert_code("service_closed"):
             await self.service.generate_image("cat")
         with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
@@ -174,7 +172,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_wait_ready_woken_by_close(self):
         other = self.main.Main(self.context, {})
         self.addAsyncCleanup(other.terminate)
-        waiter = asyncio.create_task(other.get_service().wait_ready(10))
+        waiter = asyncio.create_task(other._service.wait_ready(10))
         await asyncio.sleep(0)
         await other.terminate()
         with self.assert_code("service_closed"):
@@ -333,7 +331,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             other._client, httpx.Response(200, json={"model_remains": []})
         )
         await other.initialize()
-        svc = other.get_service()
+        svc = other._service
 
         def forbidden(*args, **kwargs):
             raise AssertionError("status rotated or inspected keys")
@@ -344,8 +342,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             patch.object(other._client, "_key_getter", side_effect=forbidden),
             patch.object(other, "get_kv_data", side_effect=forbidden, create=True),
         ):
-            self.assertTrue(svc.get_status()["ready"])
-            svc.capabilities()
+            self.assertTrue((await svc.get_status())["ready"])
+            await svc.capabilities()
             await svc.wait_ready(0)
         self.assertEqual(0, sum(s.total_requests for s in other._key_pool._states))
 
@@ -363,12 +361,12 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             terminate.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await terminate
-            self.assertEqual("closing", self.service.get_status()["state"])
+            self.assertEqual("closing", self.service._state)
             with self.assert_code("service_closed"):
                 await self.service.wait_ready(0)
             gate.set()
             await self.plugin.terminate()
-        self.assertEqual("closed", self.service.get_status()["state"])
+        self.assertEqual("closed", self.service._state)
 
     async def test_actual_video_download_and_vision_http_mock(self):
         expected_urls = ["https://example.com/video", "https://example.com/image"]
@@ -403,14 +401,15 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_initialize_wakes_waiter_and_cannot_reactivate(self):
         other = self.main.Main(self.context, {"api_key": ["fake"]})
         self.addAsyncCleanup(other.terminate)
-        svc = other.get_service()
+        svc = other._service
         waiter = asyncio.create_task(svc.wait_ready(1))
         await asyncio.sleep(0)
         await other.initialize()
-        self.assertEqual(svc.get_status(), await waiter)
+        self.assertEqual(await svc.get_status(), await waiter)
         await other.terminate()
-        await other.initialize()
-        self.assertEqual("closed", svc.get_status()["state"])
+        with self.assert_code("service_closed"):
+            await other.initialize()
+        self.assertEqual("closed", svc._state)
 
     async def test_temp_inputs_respect_configuration(self):
         temporary_audio = self.plugin._cache_dir / "cached.mp3"
@@ -425,11 +424,11 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             side_effect=AssertionError("paid request")
         )
         with self.assertRaises(ValueError):
-            await other.get_service().upload_file(str(temporary_audio))
+            await other._service.upload_file(str(temporary_audio))
         other._client.request_json.assert_not_awaited()
 
     async def test_shared_video_mode_validation_preserves_tool_hints(self):
-        tool = next(t for t in self.tools if t.name == "mmx_generate_video")
+        tool = next(t for t in self.context.llm_tools if t.name == "mmx_generate_video")
         for tool_options, sdk_options in (
             (
                 {"model": "MiniMax-Hailuo-02", "lastFrame": "https://example.com/x"},
@@ -477,9 +476,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(other._quota, "info", side_effect=info):
             with self.assertRaisesRegex(RuntimeError, "quota failed"):
-                await other.get_service().get_quota()
+                await other._service.get_quota()
             self.assertTrue(stopped.is_set())
-        self.assertFalse(other.get_service()._active)
+        self.assertFalse(other._service._active)
 
     async def test_close_cancels_admitted_sync_request(self):
         self.gate = asyncio.Event()
@@ -488,8 +487,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.terminate()
         with self.assertRaises(asyncio.CancelledError):
             await call
-        self.assertEqual("closed", self.service.get_status()["state"])
-        self.assertEqual(set(), self.service._active)
+        self.assertEqual("closed", self.service._state)
+        self.assertFalse(self.service._active)
 
     async def test_parent_review_close_does_not_wait_for_consumer_continuation(self):
         started = asyncio.Event()
@@ -516,7 +515,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(self.plugin.terminate(), 2)
                 self.assertTrue(interrupted.is_set())
                 self.assertFalse(caller.done())
-                self.assertEqual("closed", self.service.get_status()["state"])
+                self.assertEqual("closed", self.service._state)
             finally:
                 continuation.set()
                 self.gate.set()
@@ -531,16 +530,16 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 await other.initialize()
             with self.subTest(phase=phase):
                 with self.assert_code("not_ready"):
-                    await other.get_service().search("query")
+                    await other._service.search("query")
         self.assertEqual([], self.calls)
 
     async def test_set_configured_toggles_ready_and_unavailable(self):
         other = self.main.Main(self.context, {"api_key": []})
         self.addAsyncCleanup(other.terminate)
         await other.initialize()
-        svc = other.get_service()
-        self.assertEqual("unavailable", svc.get_status()["state"])
-        self.assertEqual("missing_api_key", svc.get_status()["reason"])
+        svc = other._service
+        self.assertEqual("unavailable", (await svc.get_status())["state"])
+        self.assertEqual("missing_api_key", (await svc.get_status())["reason"])
 
         waiter = asyncio.create_task(svc.wait_ready(5))
         await asyncio.sleep(0)
@@ -551,7 +550,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(status["reason"])
 
         svc._set_configured(False)
-        status = svc.get_status()
+        status = await svc.get_status()
         self.assertEqual("unavailable", status["state"])
         self.assertFalse(status["ready"])
         self.assertEqual("missing_api_key", status["reason"])
@@ -561,27 +560,27 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_set_configured_while_initializing_only_records_flag(self):
         other = self.main.Main(self.context, {"api_key": []})
         self.addAsyncCleanup(other.terminate)
-        svc = other.get_service()
+        svc = other._service
 
         svc._set_configured(True)
-        self.assertEqual("initializing", svc.get_status()["state"])
-        self.assertIsNone(svc.get_status()["reason"])
+        self.assertEqual("initializing", (await svc.get_status())["state"])
+        self.assertIsNone((await svc.get_status())["reason"])
 
         svc._initialize()
-        self.assertEqual("ready", svc.get_status()["state"])
+        self.assertEqual("ready", (await svc.get_status())["state"])
 
     async def test_set_configured_ignored_while_closing_and_after_close(self):
         other = self.main.Main(self.context, {"api_key": ["fake-key"]})
         self.addAsyncCleanup(other.terminate)
         await other.initialize()
-        svc = other.get_service()
+        svc = other._service
 
         svc._begin_close()
         svc._set_configured(False)
-        self.assertEqual("closing", svc.get_status()["state"])
-        self.assertEqual("service_closed", svc.get_status()["reason"])
+        self.assertEqual("closing", svc._state)
+        self.assertEqual("service_closed", svc._reason)
 
         await other.terminate()
         svc._set_configured(True)
-        self.assertEqual("closed", svc.get_status()["state"])
-        self.assertEqual("service_closed", svc.get_status()["reason"])
+        self.assertEqual("closed", svc._state)
+        self.assertEqual("service_closed", svc._reason)

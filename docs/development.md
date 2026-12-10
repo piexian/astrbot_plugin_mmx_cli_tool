@@ -2,9 +2,9 @@
 
 这份文档面向要修改或扩展本插件的开发者：说明分层结构、凭据与区域模型、数据落盘位置、请求与错误处理、新增指令与工具的步骤，以及测试和提交约定。普通使用请看 README。
 
-- [README](../README.md)：安装、配置项、使用说明，也有项目结构树、协作 SDK 概览与开发验证摘要。
+- [README](../README.md)：安装、配置项、使用说明，也有项目结构树、原生服务概览与开发验证摘要。
 - [docs/commands.md](commands.md)：`/mmx` 指令的完整参考。
-- [docs/plugin-api.md](plugin-api.md)：其他插件调用本插件的协作 SDK v1。
+- [docs/plugin-api.md](plugin-api.md)：其他插件如何发现和调用 MiniMax 原生服务。
 - [CHANGELOG](../CHANGELOG.md)：版本变更记录。
 
 ## 目录
@@ -50,14 +50,14 @@
    账号接口      main.py 或 web_api -> mmx/account.py -> MiniMaxClient.request(签名头, OAuth 令牌) -> agent.minimax.* / 账号后台
    LLM 供应商    AstrBot 供应商体系 -> mmx/llm_provider.py (自带 httpx 客户端，不经 MiniMaxClient) -> agent.minimax.cn / .io 的 /mavis/api/v1/llm
    工作台后端    web_api 另外直接调用 Matrix、账号接口、QuotaAPI、VisionAPI
-   协作 SDK      其他插件 -> mmx/plugin_service.py::MiniMaxService -> 同一批封装对象（见 docs/plugin-api.md）
+   原生服务      其他插件 -> context.service -> mmx/plugin_service.py::MiniMaxService -> 同一批业务对象
 ```
 
 `main.py::Main` 的生命周期：
 
 - `__init__`：读配置；建数据目录和 `MiniMaxClient`（无 Key 用空串，1 个 Key 为固定 Key，多于 1 个用 `KeyPool`）；创建全部封装对象和 17 个工具并 `context.add_llm_tools(*self._tools)`。
-- `initialize`：`_sync_login_key()`，`MiniMaxService._initialize()`，注册工作台路由，注册 `minimax_code` 适配器类型，`set_token_source(...)` 绑定登录态，`_sync_provider_source()`，按 `auto_signin` 启动签到循环。
-- `terminate`：取消签到循环，注销运行时供应商，清理令牌来源与适配器类型，关闭工作台路由，`_begin_close()`；随后在 `asyncio.shield` 保护的清理任务里 `_drain()` 在途 SDK 调用，关闭 OAuth、Matrix 媒体和主客户端，`_finish_close()`。重复调用等待同一个任务。
+- `initialize`：同步登录 Key、工作台路由和供应商，调用 `context.service.provide((MiniMaxProtocol, self._service))`，按配置启动后台任务并更新业务就绪状态。宿主在初始化成功后发布服务。
+- `terminate`：宿主先撤销服务句柄；插件立即拒收新调用，唤醒等待 Key 的调用者，取消并排空在途业务，再清理供应商、工作台和客户端。重复卸载等待同一个清理任务。
 
 `mmx/` 模块表（`mmx/__init__.py` 只做导出）：
 
@@ -74,7 +74,7 @@
 | `mmx/llm_provider.py` | MiniMax Code 对话供应商 `MiniMaxCodeProvider`、适配器类型注册、云端模型目录 |
 | `mmx/web_api.py` | `MCodeWebAPI`：工作台 18 条路由、`EventHub` 事件流、异常到 HTTP 状态的映射 |
 | `mmx/canvas_store.py` | `CanvasStore`：画布文档按会话落盘，操作幂等 |
-| `mmx/plugin_service.py` | `MiniMaxService`：协作 SDK v1 门面与生命周期状态机 |
+| `mmx/plugin_service.py` | `MiniMaxService`：实现 `service_protocol.py` 中的 21 个异步方法，管理 Key 就绪和在途调用 |
 | `mmx/direct_command_args.py` | `/mmx` 指令参数解析器与参数 dataclass |
 | `mmx/files.py` | `FileAPI`：开放平台文件上传、列表、删除、检索 |
 | `mmx/transcription.py` | `TranscriptionService`：转写的输入边界、附件下载、结果保存策略 |
@@ -155,7 +155,7 @@ OAuth 登录（`mmx/oauth.py::OAuthClient`）：
 | `<数据目录>/auth.json` | OAuth 令牌：`access_token`、`refresh_token`、`expires_at`、`region`、`scopes`、`login_epoch` | `TokenStore` | 0600 | 登录写入，刷新覆盖；`/mmx logout`、工作台登出、刷新被服务端明确拒绝时删除 |
 | `<数据目录>/open_api_key.json` | `{"login_epoch": ..., "api_key": ...}` | `ApiKeyStore` | 0600 | 取得 Key 时写入；登出时删除；epoch 不符按不存在处理 |
 | `<数据目录>/canvas/<session_id>.json` | 工作台画布文档 | `CanvasStore` | 0600 | 工作台操作时写入，不自动清理 |
-| `<数据目录>` 下其他文件 | 管理员或用户放入的输入文件；`mmx_video_download`、转写 `out`、SDK `download_video(out=)` 的输出 | 用户或调用方 | 默认 | 不自动清理 |
+| `<数据目录>` 下其他文件 | 管理员或用户放入的输入文件；`mmx_video_download`、转写 `out`、服务方法 `download_video(out=)` 的输出 | 用户或调用方 | 默认 | 不自动清理 |
 | AstrBot 临时目录 | 生成的图片、视频、语音、音乐、音效、转写文件，搜图缓存，工作台媒体 | 工具、指令、工作台 | 默认 | 插件不清理，交给 AstrBot；工作台以图搜图上传的图片用后即删 |
 | AstrBot 配置（非插件文件） | `provider_sources` 里的 `mmx_minimax_code` 源、`provider` 里的 `mmx_minimax_code/<模型>` 条目；`thinking_effort` | `_ensure_provider_source`、`config/effort` 路由 | 由 AstrBot 管理 | 见第 7 节 |
 
@@ -201,7 +201,7 @@ OAuth 登录（`mmx/oauth.py::OAuthClient`）：
 - 非 2xx 响应由 `MiniMaxClient.request` 把 `(key_index, model, error)` 交给 `Main._on_pool_error`：`QUOTA` 把该模型剩余记为 0，`AUTH` 停用该 Key。回写本身失败时把异常挂到原始 `MiniMaxError` 的 note 上，不覆盖它。
 - HTTP 200 内的业务额度错误（`base_resp.status_code`）不回写，最多滞后一个刷新周期。
 
-额度类入口（`/mmx quota`、`mmx_check_quota`、SDK `get_quota`、工作台额度）对每个 Key 单独调用 `QuotaAPI.info(key)`：
+额度类入口（`/mmx quota`、`mmx_check_quota`、服务方法 `get_quota`、工作台额度）对每个 Key 单独调用 `QuotaAPI.info(key)`：
 
 - `mmx_check_quota` 拿到的是配置里的 Key 列表；列表为空时传 `None`，`QuotaAPI.info` 回落到客户端当前的 Key（登录获取的 Key）。
 - 依次尝试 `quota_endpoints`（`/v1/token_plan/remains`、旧 openplatform 路径、旧 www 子域），遇到网络错误或 404/405 才换下一个；`sk-api-` 开头的 Key 改走 `/account/query_balance`，结果带 `kind: account_balance`。
@@ -235,7 +235,7 @@ OAuth 登录（`mmx/oauth.py::OAuthClient`）：
 | 直接指令 | 文本回复：`MiniMaxError` 经 `friendly_message`；其他异常是 `<动作>失败: <异常文本>`；参数错误是 `DirectCommandError` 的用法文本 |
 | LLM 工具 | `tool_result(json.dumps(...))` 的 JSON 字符串，见下 |
 | 工作台 | `_guarded` 捕获异常，经 `_error_status` 转成 HTTP 状态和文案，同时写一条终端事件 |
-| SDK | 直接抛异常（`ValueError`、`ServiceError`、`MiniMaxError`），见 `docs/plugin-api.md` |
+| 插件间服务 | 业务方法直接抛出参数、就绪或上游异常；失效句柄由宿主抛出 `ServiceUnavailableError` |
 
 LLM 工具的 JSON 形态：
 
@@ -252,7 +252,7 @@ LLM 工具的 JSON 形态：
 | 账号接口（`MiniMaxCodeAccount._signed_request`、`remains`） | 同上 | `AUTH` 错误 | 同上，区域变化时重算域名；单次请求超时 15 秒 | 同上；信封错误（`base_resp.status_code` 或 `statusInfo.code` 非 0）抛 `GENERAL` |
 | 对话供应商（`MiniMaxCodeProvider.text_chat`、`text_chat_stream`） | 每次请求读登录态 | anthropic `AuthenticationError`（401） | 同一 epoch 内刷新并重试一次；流式只在首个事件之前重试 | 抛原异常；请求期间 epoch 变化则抛"账号已切换" |
 
-刷新由 `Main._refresh_matrix_token` 完成并受 `_refresh_lock` 保护：只有 `_REFRESH_FATAL_CODES` 里的错误码才清除本地令牌，其他失败只记日志。
+原生 Matrix 方法和共享的 Matrix 生图路由按 `login_epoch` 绑定单次操作。上传后的检索和 401 重试只使用原登录，换号后拒绝继续。临期和 401 刷新共用 `_refresh_lock`；旧响应不能覆盖新登录，只有 `_REFRESH_FATAL_CODES` 中的错误才会清除仍匹配的令牌。
 
 ## 5. 直接指令
 
@@ -280,7 +280,7 @@ LLM 工具的 JSON 形态：
 
 - 直接指令用 kebab-case 参数，如 `--aspect-ratio`、`--sample-rate`。图片、语音、视频解析器的多词参数同时接受 camelCase 别名（如 `--aspectRatio`）；例外是 `--no-wait`，它的别名是 `--async`。
 - `file delete` 的 `--file-id` 也接受 `--fileId`；转写（`--response-format`、`--timestamp-level`）、音乐、搜图没有 camelCase 别名。
-- LLM 工具参数用工具声明里的名称，一律 camelCase，如 `aspectRatio`、`sampleRate`、`responseFormat`、`timestampLevel`，以各工具的声明为准；SDK 的参数是 snake_case。
+- LLM 工具参数用工具声明里的名称，一律 camelCase，如 `aspectRatio`、`sampleRate`、`responseFormat`、`timestampLevel`，以各工具的声明为准；原生服务的参数是 snake_case。
 
 参数写法由 `_parse_cli_args` 统一处理：
 
@@ -327,7 +327,7 @@ LLM 工具的 JSON 形态：
 3. 封装层调用放进 `try`：失败 `logger.error` 并返回 `{"ok": false, "error": "<动作>失败: <异常>"}`。解析本地路径的代码最好也放进 `try`，避免像图片工具那样把 `ValueError` 抛给 AstrBot。
 4. 产出媒体就保存到 `cache_dir`，返回本地路径，并在 `hint` 里提醒模型用本地路径发送。
 5. 仅管理员可用的工具在 `call` 开头调用 `_admin_only_result(context)`。
-6. 在 `tools/__init__.py` 导出，在 `Main.__init__` 的 `self._tools` 里实例化；同步 `tests/test_plugin_wiring.py` 里的注册数量断言，以及 README 的工具表和数量；要对外开放时再扩展 SDK。
+6. 在 `tools/__init__.py` 导出，在 `Main.__init__` 的 `self._tools` 里实例化；同步 `tests/test_plugin_wiring.py` 里的注册数量断言，以及 README 的工具表和数量；要对外开放时再扩展服务契约和实现。
 
 ## 7. MiniMax Code 对话通道
 
@@ -491,19 +491,19 @@ LLM 工具的 JSON 形态：
 - 文件名安全：自动保存使用时间戳或随机 ID 命名，避免路径注入。
 - 可读目录：LLM 工具和直接指令里手写的图片、音频路径，以及 `mmx_file_upload` 的上传文件，仅允许位于插件数据目录（`data/plugin_data/astrbot_plugin_mmx_cli_tool/`）或 AstrBot 临时目录内，避免模型诱导读取任意宿主文件。路径先 `resolve()` 再判断包含关系，指向目录之外的绝对路径、`..` 穿越和指向目录外的符号链接都会被拒绝。当前消息和引用消息中的附件仍由 AstrBot 解析后提交。
 - 临时目录信任面：AstrBot 临时目录由所有插件共享（聊天附件、其他插件的临时文件都在其中）。放行该目录意味着 LLM 工具可读取其中的任意文件，并非「仅聊天图片」。配置项 `allow_astrbot_temp_dir` 关闭后只允许插件数据目录，代价是生成结果无法再作为输入。
-- 可写目录：生成的媒体和转写文件默认保存到 AstrBot 临时目录。`mmx_video_download` 以及转写指令的 `out` 仅允许写入插件数据目录，越界路径（`..` 穿越、指向数据目录之外的绝对路径）一律拒绝；转写的 `out` 与 SDK 的 `download_video(out=)` 还会直接拒绝任何绝对路径。
+- 可写目录：生成的媒体和转写文件默认保存到 AstrBot 临时目录。`mmx_video_download` 以及转写指令的 `out` 仅允许写入插件数据目录，越界路径（`..` 穿越、指向数据目录之外的绝对路径）一律拒绝；转写的 `out` 与原生服务的 `download_video(out=)` 还会直接拒绝任何绝对路径。
 - 工作台下载与以图搜图上传的限制见第 10 节；Matrix 下载只能写入调用方指定的 `allowed_dir`，并有 200 MiB 上限（第 9 节）。
 
 权限：
 
 - `/mmx file upload`、`list`、`delete` 与 `mmx_file_upload`、`mmx_file_list`、`mmx_file_delete` 仅管理员可用；`/mmx login`、`logout`、`signin`、`usage` 也仅管理员可用。
 - 工作台路由沿用 AstrBot 控制台的登录鉴权。
-- SDK 的文件方法是受信任的插件协作接口，不代替消费者自己的用户权限检查（见 `docs/plugin-api.md`）。
+- 原生服务的文件方法是受信任的插件协作接口，不代替消费者自己的用户权限检查（见 `docs/plugin-api.md`）。
 
 网络输入：
 
 - 转写附件下载：仅下载平台解析出的附件 URL，不携带 MiniMax Key（使用独立的 httpx 客户端），限制 50 MB、60 秒并拒绝重定向；带用户名密码或缺少主机名的 URL 被拒绝；附件来源沿用平台的信任边界。转写的 `file` 不接受手写远端 URL。
-- 参数验证：工具、指令、SDK 入口处校验关键参数（数值范围、互斥组合、必填项）；工具 schema 由 `validate_tool_schema` 约束，SDK 用 `inspect.signature(...).bind` 拒绝未知参数。
+- 工具、指令和服务在付费前校验参数。工具 schema 由 `validate_tool_schema` 检查，服务按 `MiniMaxProtocol` 的签名拒绝未声明的参数。
 - 响应体解析有上限：SSE 单个事件不超过 1 MiB，转写流累计文本不超过 2 MiB。
 
 ## 12. 测试
@@ -526,7 +526,7 @@ CI（`.github/workflows/tests.yml`）：
 - `tests/support.py::plugin_modules(root)`：上下文管理器，往 `sys.modules` 里放最小的 `astrbot.*` 替身（`FunctionTool`、`filter` 装饰器、`AstrBotConfig`、`astrbot.api.web` 的请求与响应工厂；数据目录指向 `root`，临时目录指向 `root/temp`），然后导入 `main` 与 `tools`。同文件还有 `Event`、`File`、`Record`、`Reply`、`WebApiContext`、`UploadFile` 等替身。
 - `tests/test_llm_provider.py::provider_stubs`：补齐 `astrbot.core.provider.*` 与 `anthropic` 的桩并重新导入 `mmx.llm_provider`；`make_fake_context()` 返回带供应商管理器桩的 `(context, config, manager)`。涉及登录、提供商源、对话供应商的测试需要它们（`tests/test_login_api_key.py` 同时用了两者）。
 - HTTP 用 `httpx.MockTransport`，常见写法是 `client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))`。`ImageAPI.save`、`VideoAPI.download`、`SpeechAPI.save`、`VisionAPI` 取 URL 图片会自己创建 `httpx.AsyncClient`，测试里必须打补丁。
-- `tests/native_discovery.py`：可选的真实宿主契约测试，用真实的 `Context.get_registered_star` 与 `StarMetadata` 检查原生发现和生命周期。文件名不匹配 `test*.py`，`discover` 不会收集它，也不在仅依赖 httpx 的 CI 里；在装有 AstrBot 的环境用 `python -m unittest discover -s tests -p native_discovery.py -v` 运行。
+- `tests/native_discovery.py`：在 AstrBot 4.30.4 环境运行 `python -m unittest discover -s tests -p native_discovery.py -v`。用例在临时根目录中检查原生服务的成功发布、失败回滚、消费者注入、卸载和重载，不接入已有实例。
 - 在装有 AstrBot 的环境运行 `python -B -m unittest discover -s tests -p native_llm_payload.py`，可用本地 HTTP 传输层检查模型覆盖、切区和最终出站 JSON，无需登录。
 
 给新指令或工具写测试：
@@ -560,7 +560,7 @@ PR：
 | 指令或用法 | `README.md`、`docs/commands.md`、`.astrbot-plugin/i18n/zh-CN.json`（涉及的命令） |
 | 配置项 | `_conf_schema.json`（含 `hint`）、README 的配置表 |
 | 内部机制、安全规则 | 本文档 |
-| 对外 SDK | `docs/plugin-api.md`、`mmx/plugin_service.py` |
+| 插件间服务 | `service_protocol.py`、`contract/minimax/__init__.pyi`、`mmx/plugin_service.py`、`docs/plugin-api.md` |
 | 发布 | `CHANGELOG.md`（`## <版本> - <日期>` 加要点）、`metadata.yaml` 的 `version` |
 
 版本号：`chore: bump 0.7.1` 一次改了 `CHANGELOG.md`、`metadata.yaml`、`web/package.json`；也有功能提交顺带升版本（如 `feat: ... bump 0.6.0`）。
@@ -574,10 +574,9 @@ PR：
 - `/mmx quota` 展示脱敏后的 Key（前 4 位加后 4 位），登录获取的 Key 也会这样显示。
 - 认证失败的文案仍写"请检查配置中的 api_key"（`classify_error`）和"API Key 无效，请检查插件配置。"（`friendly_message`），即使 Key 是登录自动获取的，这时应重新 `/mmx login`。
 - 工作台额度面板的区域标签读取 `region` 配置（`_quota_payload`），不跟随登录区域；状态栏（`_status_payload`）则用登录区域。
-- 未配置 Key 也未登录时，指令没有前置检查，请求带着空 Bearer 发出并得到 401；只有 SDK 用 `not_ready` 拒绝。
+- 开放平台指令缺少 Key 时可能收到 401；原生服务在提交开放平台请求前会以 `not_ready` 拒绝。原生服务的 Matrix 搜图、反搜、音乐和音效方法另外检查 OAuth 登录态。
 - 按模型额度选择依赖额度接口返回的计划级模型名与请求模型能对上（`resolve_quota_model`）；对不上时该 Key 按额度未知参与轮转，不会更差但也没有额度加成。
 - 单 Key 模式不走池，额度感知只在多 Key（含登录 Key 合并后多于 1 个）时生效。
 - `ErrorCategory.NETWORK` 没有产生方，网络与超时异常以原始 `httpx` 异常的文本回复。
 - 工作台登出不会注销运行时回退的供应商实例（`/mmx logout` 会）；实例留着但没有令牌，请求会因 `AUTH` 失败。
 - 工作台下载路由始终以 AstrBot 临时目录为根，不受 `allow_astrbot_temp_dir` 影响。
-- `tests/native_discovery.py` 断言注册 13 个工具，而 `Main` 现在注册 17 个，在装有 AstrBot 的环境运行前需要同步这个数字。

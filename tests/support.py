@@ -237,10 +237,21 @@ def stream_response(content, *, content_type="text/event-stream", status_code=20
     )
 
 
+class ServiceRecorder:
+    """离线用例只记录提供方注册；服务发现由真实宿主用例验证。"""
+
+    def __init__(self):
+        self.registrations = []
+
+    def provide(self, *registrations):
+        self.registrations.extend(registrations)
+
+
 class WebApiContext:
     """支持 register_web_api / registered_web_apis 的 Context 替身。"""
 
     def __init__(self):
+        self.service = ServiceRecorder()
         self.registered_web_apis = []
         self.llm_tools = []
 
@@ -263,7 +274,7 @@ class WebApiContext:
 @contextmanager
 def plugin_modules(root: Path):
     names = (
-        "astrbot", "astrbot.api", "astrbot.api.event", "astrbot.api.util", "astrbot.core",
+        "astrbot", "astrbot.api", "astrbot.api.star", "astrbot.api.event", "astrbot.api.util", "astrbot.core",
         "astrbot.core.agent", "astrbot.core.agent.run_context", "astrbot.core.agent.tool",
         "astrbot.core.astr_agent_context", "astrbot.core.message",
         "astrbot.api.web",
@@ -274,7 +285,9 @@ def plugin_modules(root: Path):
     api.FunctionTool = Tool
     api.logger = test_logger
     api.AstrBotConfig = dict
-    api.star = SimpleNamespace(Star=Star, Context=object)
+    api.star = modules["astrbot.api.star"]
+    api.star.Star, api.star.Context = Star, WebApiContext
+    api.star.service_contract = decorator
     modules["astrbot.api.event"].AstrMessageEvent = Event
     modules["astrbot.api.event"].filter = SimpleNamespace(
         command_group=command_group, permission_type=decorator,

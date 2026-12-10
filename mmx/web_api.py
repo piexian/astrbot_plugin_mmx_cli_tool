@@ -540,7 +540,7 @@ class MCodeWebAPI:
 
     async def _status_payload(self) -> dict[str, Any]:
         plugin = self._plugin
-        service_status = plugin._service.get_status()
+        service_status = await plugin._service.get_status()
         state = str(service_status.get("state") or "initializing")
         mapped = {
             "ready": "ready",
@@ -581,7 +581,7 @@ class MCodeWebAPI:
             "provider_source_state": str(
                 getattr(plugin, "_provider_source_state", "") or ""
             ),
-            "capabilities": list(plugin._service.capabilities().get("features", [])),
+            "capabilities": (await plugin._service.capabilities())["features"],
             "views": [VIEW_NAME],
         }
 

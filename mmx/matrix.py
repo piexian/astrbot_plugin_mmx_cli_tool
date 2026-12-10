@@ -8,6 +8,8 @@ User-Agent: MiniMaxAgent；生成类超时 10 分钟，其他 2 分钟。
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from .client import MiniMaxClient
@@ -31,19 +33,32 @@ _UPLOAD_URL_TIMEOUT = 1500.0
 LOGIN_HINT = "该功能需要 MiniMax 账号授权，请管理员发送 /mmx login 完成绑定"
 
 
+CredentialGetter = Callable[[], Awaitable[tuple[str, str]]]
+
+
 class MatrixAPI:
     """MiniMax Matrix MCP 工具调用（搜图、以图搜图、音乐音效生成、媒体上传）。"""
 
     def __init__(
         self,
         client: MiniMaxClient,
-        creds_getter: Callable[[], Awaitable[tuple[str, str]]],
-        token_refresher: Callable[[], Awaitable[tuple[str, str]]] | None = None,
+        creds_getter: CredentialGetter,
+        token_refresher: CredentialGetter | None = None,
     ) -> None:
         """creds_getter/token_refresher 均返回 (region, token)，供调用与 401 重试使用。"""
         self._client = client
-        self._creds_getter = creds_getter
-        self._token_refresher = token_refresher
+        self._credentials = ContextVar(
+            "matrix_credentials", default=(creds_getter, token_refresher)
+        )
+
+    @contextmanager
+    def use_credentials(self, getter: CredentialGetter, refresher: CredentialGetter):
+        """让同一调用的上传、提交和鉴权重试共用绑定的凭据来源。"""
+        binding = self._credentials.set((getter, refresher))
+        try:
+            yield
+        finally:
+            self._credentials.reset(binding)
 
     async def _request(
         self, url: str, tool: str, body: dict[str, Any], token: str, timeout: float | None
@@ -63,16 +78,17 @@ class MatrixAPI:
 
         401/403 时若有 token_refresher 则强制刷新后重试一次，仍失败提示重新登录。
         """
-        region, token = await self._creds_getter()
+        get_credentials, refresh_token = self._credentials.get()
+        region, token = await get_credentials()
         if not token:
             raise MiniMaxError(ErrorCategory.AUTH, LOGIN_HINT)
         url = matrix_mcp_endpoint(region, tool)
         try:
             data = await self._request(url, tool, body, token, timeout)
         except MiniMaxError as exc:
-            if exc.category is not ErrorCategory.AUTH or not self._token_refresher:
+            if exc.category is not ErrorCategory.AUTH or not refresh_token:
                 raise
-            region, token = await self._token_refresher()
+            region, token = await refresh_token()
             if not token:
                 raise MiniMaxError(ErrorCategory.AUTH, LOGIN_HINT) from exc
             url = matrix_mcp_endpoint(region, tool)

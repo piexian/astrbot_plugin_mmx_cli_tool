@@ -12,6 +12,9 @@ import json
 import re
 import time as _time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -24,7 +27,8 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from astrbot.api.util import SessionController, session_waiter
 from .mmx import MiniMaxClient
-from .mmx.plugin_service import MiniMaxService, ServiceError
+from .mmx.plugin_service import MiniMaxService
+from .service_protocol import MiniMaxProtocol
 from .mmx.apis.image import ImageAPI
 from .mmx.apis.video import VideoAPI
 from .mmx.apis.search import SearchAPI
@@ -35,10 +39,10 @@ from .mmx.apis.transcription import SpeechToTextAPI, TranscriptionOptions
 from .mmx.transcription import TranscriptionService
 from .tools.transcription_tools import transcribe_event
 from .mmx.files import FileAPI
-from .mmx.matrix import MatrixAPI
+from .mmx.matrix import LOGIN_HINT, MatrixAPI
 from .mmx.account import MiniMaxCodeAccount
 from .mmx.media_transfer import MatrixMediaClient, MediaTransferError
-from .mmx.oauth import ApiKeyStore, OAuthClient, OAuthError, TokenStore
+from .mmx.oauth import ApiKeyStore, OAuthClient, OAuthError, OAuthToken, TokenStore
 from .mmx.web_api import EFFORT_LEVELS, MCodeWebAPI
 from .mmx.vision_input import extract_image_input, extract_image_inputs
 from .mmx.direct_command_args import (
@@ -316,7 +320,7 @@ class Main(star.Star):
         self._image = ImageAPI(
             self._client,
             self._matrix,
-            self._oauth_available,
+            self._matrix_login,
             self._default_image_model,
             data_dir=str(self._plugin_data_dir),
             extra_allowed_dirs=self._extra_dirs,
@@ -390,15 +394,10 @@ class Main(star.Star):
         ]
         context.add_llm_tools(*self._tools)
 
-    def get_service(self, api_version: int = 1) -> MiniMaxService:
-        if type(api_version) is not int or api_version != 1:
-            raise ServiceError("unsupported_version")
-        return self._service
-
     async def initialize(self) -> None:
+        self._service._check_closed()
         # 先按登录账号补全 API Key，就绪状态才能反映真实可用性
         await self._sync_login_key()
-        self._service._initialize()
         self._web_api = MCodeWebAPI(self)
         self._web_api.register()
         try:
@@ -429,12 +428,29 @@ class Main(star.Star):
         except Exception as e:
             logger.warning(f"[mmx] LLM 运行时来源绑定失败: {e}")
         await self._sync_provider_source()
+        self.context.service.provide((MiniMaxProtocol, self._service))
         if self._auto_signin_enabled:
             self._auto_signin_task = asyncio.create_task(self._auto_signin_loop())
         self._started = True
         self._ensure_key_quota_task()
+        self._service._initialize()
 
     async def terminate(self) -> None:
+        if self._terminate_task is None:
+            self._service._begin_close()
+            self._terminate_task = asyncio.create_task(self._terminate())
+        await asyncio.shield(self._terminate_task)
+
+    async def _terminate(self) -> None:
+        async with AsyncExitStack() as cleanup:
+            cleanup.callback(self._service._finish_close)
+            cleanup.push_async_callback(self._client.close)
+            cleanup.push_async_callback(self._matrix_media.close)
+            cleanup.push_async_callback(self._oauth.close)
+            cleanup.push_async_callback(self._stop_integrations)
+            await self._service._drain()
+
+    async def _stop_integrations(self) -> None:
         if self._auto_signin_task is not None:
             self._auto_signin_task.cancel()
             self._auto_signin_task = None
@@ -460,91 +476,68 @@ class Main(star.Star):
                 logger.warning(f"[mmx] 注销 MiniMax Code 供应商适配器失败: {e}")
         if self._web_api is not None:
             await self._web_api.close()
-        self._service._begin_close()
-        if self._terminate_task is None:
 
-            async def cleanup():
-                try:
-                    await self._service._drain()
-                finally:
-                    try:
-                        try:
-                            await self._oauth.close()
-                            await self._matrix_media.close()
-                        finally:
-                            await self._client.close()
-                    finally:
-                        self._service._finish_close()
+    @asynccontextmanager
+    async def _matrix_login(self) -> AsyncIterator[bool]:
+        """在一次 Matrix 业务内只使用开始时的 OAuth 登录。"""
+        login = self._token_store.load()
+        if login is None or not login.login_epoch:
+            yield False
+            return
 
-            self._terminate_task = asyncio.create_task(cleanup())
-        await asyncio.shield(self._terminate_task)
-
-    async def _oauth_available(self) -> bool:
-        """生图路由谓词：刷新后仍有 OAuth 令牌才认为 Matrix 网关可用。"""
-        token = self._token_store.load()
-        if token and token.is_expired():
-            try:
-                refreshed = await self._oauth.refresh(
-                    token.refresh_token,
-                    token.region,
-                    login_epoch=token.login_epoch,
-                )
-            except OAuthError:
-                return False
-            self._token_store.save(refreshed)
-            token = refreshed
-        return token is not None
+        credentials = partial(
+            self._matrix_oauth_credentials, expected_epoch=login.login_epoch
+        )
+        _, token = await credentials()
+        refresh = partial(credentials, force_refresh=True)
+        with self._matrix.use_credentials(credentials, refresh):
+            yield bool(token)
 
     async def _matrix_credentials(self) -> tuple[str, str]:
-        """Matrix 凭据 (region, token)：优先 OAuth Token（临期自动刷新），回退静态 API Key。
-
-        仅在刷新令牌被服务端明确拒绝时清除登录态；网络等临时故障保留 Token。
-        """
-        token = self._token_store.load()
-        if token and token.is_expired():
-            async with self._refresh_lock:
-                token = self._token_store.load()  # 双检：可能已被并发请求刷新
-                if token and token.is_expired():
-                    try:
-                        refreshed = await self._oauth.refresh(
-                            token.refresh_token,
-                            token.region,
-                            login_epoch=token.login_epoch,
-                        )
-                    except OAuthError as e:
-                        if e.code in _REFRESH_FATAL_CODES:
-                            logger.warning(
-                                f"[mmx] 登录态已被服务端拒绝，清除本地 Token: {e}"
-                            )
-                            self._token_store.clear()
-                            token = None
-                        else:
-                            logger.warning(
-                                f"[mmx] OAuth Token 刷新失败（临时故障）: {e}"
-                            )
-                    else:
-                        self._token_store.save(refreshed)
-                        return refreshed.region, refreshed.access_token
-        if token and not token.is_expired():
-            return token.region, token.access_token
-        if self._static_keys:
+        region, token = await self._matrix_oauth_credentials()
+        if not token and self._static_keys:
             return self._region, self._static_keys[0]
-        return self._region, ""
+        return region, token
 
     async def _refresh_matrix_token(self) -> tuple[str, str]:
-        """401/403 后强制刷新 OAuth Token（加锁，防止轮换时并发覆盖）。仅 OAuth 模式有效。"""
+        return await self._matrix_oauth_credentials(force_refresh=True)
+
+    def _load_matrix_login(self, expected_epoch: str | None) -> OAuthToken | None:
+        token = self._token_store.load()
+        if expected_epoch is not None:
+            if token is None:
+                raise MiniMaxError(ErrorCategory.AUTH, LOGIN_HINT)
+            if token.login_epoch != expected_epoch:
+                raise MiniMaxError(ErrorCategory.AUTH, "MiniMax 账号已切换，请重新发起调用")
+        return token
+
+    async def _matrix_oauth_credentials(
+        self, *, force_refresh: bool = False, expected_epoch: str | None = None
+    ) -> tuple[str, str]:
+        token = self._load_matrix_login(expected_epoch)
+        if token is None:
+            return self._region, ""
+        if not force_refresh and not token.is_expired():
+            return token.region, token.access_token
+
         async with self._refresh_lock:
-            token = self._token_store.load()
-            if not token:
+            current = self._load_matrix_login(expected_epoch)
+            if current is None or current.login_epoch != token.login_epoch:
                 return self._region, ""
+            if current != token and not current.is_expired():
+                return current.region, current.access_token
             try:
                 refreshed = await self._oauth.refresh(
-                    token.refresh_token, token.region, login_epoch=token.login_epoch
+                    current.refresh_token, current.region, login_epoch=current.login_epoch
                 )
-            except OAuthError as e:
-                if e.code in _REFRESH_FATAL_CODES:
+            except OAuthError as exc:
+                same_login = self._load_matrix_login(expected_epoch) == current
+                if same_login and exc.code in _REFRESH_FATAL_CODES:
                     self._token_store.clear()
-                logger.warning(f"[mmx] 强制刷新 Token 失败: {e}")
+                logger.warning(f"[mmx] OAuth Token 刷新失败: {exc}")
+                return self._region, ""
+            # 刷新期间发生登出或换账号时，旧响应不能恢复或覆盖当前登录。
+            if self._load_matrix_login(expected_epoch) != current:
                 return self._region, ""
             self._token_store.save(refreshed)
             return refreshed.region, refreshed.access_token

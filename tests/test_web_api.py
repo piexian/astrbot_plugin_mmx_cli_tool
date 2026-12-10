@@ -278,7 +278,7 @@ class WebApiTests(unittest.IsolatedAsyncioTestCase):
             ("∞", None, "已用100%"),
             (summary["current"], summary["current_reset"], summary["weekly"]),
         )
-        sdk = await self.plugin.get_service().get_quota()
+        sdk = await self.plugin._service.get_quota()
         self.assertEqual([general, legacy], sdk["accounts"][0]["data"]["model_remains"])
 
         account = await self.call("account/usage")

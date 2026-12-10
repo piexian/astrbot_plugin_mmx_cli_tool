@@ -38,7 +38,7 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.plugin = await self.start_plugin()
         self.api = self.plugin._video
-        self.sdk = self.plugin.get_service()
+        self.sdk = self.plugin._service
         self.tools = {tool.name: tool for tool in self.plugin.context.llm_tools}
 
     async def start_plugin(self, **defaults):
