@@ -7,17 +7,23 @@ import re
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
 from functools import partial
+from importlib.util import module_from_spec
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from support import ServiceRecorder, plugin_modules, test_logger
+from support import (
+    PROVIDER_ANTHROPIC_BEHAVIOR,
+    AuthenticationErrorStub,
+    WebApiContext,
+    plugin_modules,
+    provider_stubs,
+)
 
 
 def catalog_transport(llm_provider, handler):
@@ -32,200 +38,6 @@ def public_catalog(models, *, ttl=300, order=None):
         {"providerId": "other", "config": {"models": {"X": {}}}},
         {"providerId": "minimax", "config": config},
     ]}
-
-
-class ProviderMetaStub:
-    def __init__(self, id, model, type, provider_type=None):
-        self.id = id
-        self.model = model
-        self.type = type
-        self.provider_type = provider_type
-
-
-class ProviderTypeStub:
-    CHAT_COMPLETION = "chat_completion"
-
-
-class AsyncAnthropicStub:
-    def __init__(self, **kwargs):
-        self.kwargs = kwargs
-
-
-class AuthenticationErrorStub(Exception):
-    pass
-
-
-PROVIDER_ANTHROPIC_BEHAVIOR = {
-    "text_chat": None,  # (callable | None)
-    "text_chat_stream": None,
-}
-
-
-def make_provider_anthropic_stub():
-    class ProviderAnthropicStub:
-        def __init__(
-            self, provider_config, provider_settings, *, use_api_key: bool = True
-        ):
-            self.provider_config = provider_config
-            self.used_api_key = use_api_key
-            api_base = str(provider_config.get("api_base", "") or "").strip()
-            self.base_url = (api_base or "https://api.anthropic.com").rstrip("/")
-            self.base_url = self.base_url.removesuffix("/v1")
-            self.timeout = provider_config.get("timeout", 120)
-            self.request_headers = {}
-            self.custom_headers = self.request_headers
-            self.captured_queries = []
-            self.thinking_config = provider_config.get("anth_thinking_config", {})
-            self.set_model(provider_config.get("model", "unknown"))
-
-        def set_model(self, model_name):
-            self.model_name = model_name
-
-        def get_model(self):
-            return self.model_name
-
-        def _create_http_client(self, provider_config):
-            return None
-
-        def resolve_request_headers(self, **kwargs):
-            return {}
-
-        def _stub_extra_body(self):
-            extra = self.provider_config.get("custom_extra_body")
-            return dict(extra) if isinstance(extra, dict) else {}
-
-        def _apply_thinking_config(self, payloads):
-            thinking_type = self.thinking_config.get("type", "")
-            if thinking_type == "adaptive":
-                payloads["thinking"] = {"type": "adaptive"}
-                effort = self.thinking_config.get("effort", "")
-                output_cfg = dict(payloads.get("output_config", {}))
-                if effort:
-                    output_cfg["effort"] = effort
-                if output_cfg:
-                    payloads["output_config"] = output_cfg
-            elif not thinking_type and self.thinking_config.get("budget"):
-                payloads["thinking"] = {
-                    "budget_tokens": self.thinking_config.get("budget"),
-                    "type": "enabled",
-                }
-
-        async def _query(self, payloads, tools, **kwargs):
-            self._apply_thinking_config(payloads)
-            self.captured_queries.append(
-                {
-                    "payloads": payloads,
-                    "extra_body": self._stub_extra_body(),
-                    "tools": tools,
-                    "kwargs": kwargs,
-                }
-            )
-            return SimpleNamespace(content=[], id="stub", usage=None)
-
-        async def _query_stream(self, payloads, tools, **kwargs):
-            self._apply_thinking_config(payloads)
-            self.captured_queries.append(
-                {
-                    "payloads": payloads,
-                    "extra_body": self._stub_extra_body(),
-                    "tools": tools,
-                    "kwargs": kwargs,
-                }
-            )
-            yield "chunk"
-
-        async def terminate(self):
-            await self.client.kwargs["http_client"].aclose()
-
-        async def text_chat(self, *args, **kwargs):
-            behavior = PROVIDER_ANTHROPIC_BEHAVIOR["text_chat"]
-            if behavior is None:
-                raise NotImplementedError
-            return await behavior(*args, **kwargs)
-
-        async def text_chat_stream(self, *args, **kwargs):
-            behavior = PROVIDER_ANTHROPIC_BEHAVIOR["text_chat_stream"]
-            if behavior is None:
-                raise NotImplementedError
-                yield  # pragma: no cover
-            async for chunk in behavior(*args, **kwargs):
-                yield chunk
-
-    return ProviderAnthropicStub
-
-
-@contextmanager
-def provider_stubs():
-    """补齐 llm_provider 依赖的 astrbot/anthropic 模块桩。"""
-    entities = ModuleType("astrbot.core.provider.entities")
-    entities.ProviderMeta = ProviderMetaStub
-    entities.ProviderType = ProviderTypeStub
-    sources_pkg = ModuleType("astrbot.core.provider.sources")
-    anthropic_source = ModuleType("astrbot.core.provider.sources.anthropic_source")
-    anthropic_source.ProviderAnthropic = make_provider_anthropic_stub()
-    register_mod = ModuleType("astrbot.core.provider.register")
-    register_mod.provider_cls_map = {}
-    register_mod.provider_registry = []
-
-    def _fake_register_adapter(
-        type_name,
-        desc,
-        provider_type=None,
-        default_config_tmpl=None,
-        provider_display_name=None,
-    ):
-        def decorator(cls):
-            if default_config_tmpl is not None:
-                default_config_tmpl.setdefault("type", type_name)
-            meta = SimpleNamespace(
-                cls_type=cls,
-                type=type_name,
-                desc=desc,
-                default_config_tmpl=default_config_tmpl,
-                provider_display_name=provider_display_name,
-            )
-            register_mod.provider_registry.append(meta)
-            register_mod.provider_cls_map[type_name] = meta
-            return cls
-
-        return decorator
-
-    register_mod.register_provider_adapter = _fake_register_adapter
-    anthropic_mod = ModuleType("anthropic")
-    anthropic_mod.AsyncAnthropic = AsyncAnthropicStub
-    anthropic_mod.AuthenticationError = AuthenticationErrorStub
-    anthropic_base_client = ModuleType("anthropic._base_client")
-    anthropic_base_client.httpx = httpx
-    anthropic_mod._base_client = anthropic_base_client
-    names = (
-        "astrbot",
-        "astrbot.api",
-        "astrbot.core",
-        "astrbot.core.provider",
-    )
-    modules = {name: ModuleType(name) for name in names}
-    modules["astrbot.api"].logger = test_logger
-    modules.update(
-        {
-            "astrbot.core.provider.entities": entities,
-            "astrbot.core.provider.sources": sources_pkg,
-            "astrbot.core.provider.sources.anthropic_source": anthropic_source,
-            "astrbot.core.provider.register": register_mod,
-            "anthropic": anthropic_mod,
-            "anthropic._base_client": anthropic_base_client,
-        }
-    )
-    saved_behavior = dict(PROVIDER_ANTHROPIC_BEHAVIOR)
-    try:
-        with patch.dict(sys.modules, modules):
-            sys.modules.pop("astrbot_plugin_mmx_cli_tool.mmx.llm_provider", None)
-            import astrbot_plugin_mmx_cli_tool.mmx.llm_provider as llm_provider
-
-            yield llm_provider, anthropic_source.ProviderAnthropic
-    finally:
-        PROVIDER_ANTHROPIC_BEHAVIOR.clear()
-        PROVIDER_ANTHROPIC_BEHAVIOR.update(saved_behavior)
-        sys.modules.pop("astrbot_plugin_mmx_cli_tool.mmx.llm_provider", None)
 
 
 class StableSessionIdTests(unittest.TestCase):
@@ -1152,18 +964,32 @@ class AdapterRegistrationTests(unittest.TestCase):
         with provider_stubs() as (llm_provider, _):
             import astrbot.core.provider.register as reg
 
-            self.assertTrue(llm_provider.register_provider_adapter_type())
+            llm_provider.register_provider_adapter_type()
             self.assertIn("minimax_code", reg.provider_cls_map)
             meta = reg.provider_cls_map["minimax_code"]
             self.assertIs(meta.cls_type, llm_provider.MiniMaxCodeProvider)
             self.assertEqual(meta.default_config_tmpl["type"], "minimax_code")
             # 幂等：重复注册不叠加
-            self.assertTrue(llm_provider.register_provider_adapter_type())
+            llm_provider.register_provider_adapter_type()
             self.assertEqual(len(reg.provider_registry), 1)
             # 注销后类型与注册表清空
             llm_provider.unregister_provider_adapter_type()
             self.assertNotIn("minimax_code", reg.provider_cls_map)
             self.assertEqual(reg.provider_registry, [])
+
+    def test_unregister_compares_metadata_by_identity(self):
+        from copy import copy
+
+        with provider_stubs() as (adapter, _):
+            adapter.register_provider_adapter_type()
+            original = adapter.provider_cls_map[adapter.PROVIDER_TYPE]
+            replacement = copy(original)
+            adapter.provider_registry.append(replacement)
+            adapter.provider_cls_map[adapter.PROVIDER_TYPE] = replacement
+            adapter.unregister_provider_adapter_type()
+            self.assertIs(adapter.provider_cls_map[adapter.PROVIDER_TYPE], replacement)
+            self.assertEqual(len(adapter.provider_registry), 1)
+            self.assertIs(adapter.provider_registry[0], replacement)
 
     def test_config_mode_construction(self):
         with provider_stubs() as (llm_provider, _):
@@ -1212,33 +1038,16 @@ class AdapterRegistrationTests(unittest.TestCase):
             self.assertEqual(tmpl["provider_type"], "chat_completion")
 
 
-class FakeAstrBotConfig(dict):
-    """AstrBotConfig 桩：记录 save_config_async 调用次数。"""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.saved = 0
-
-    async def save_config_async(self, replace_config=None, *, indent: int = 2) -> bool:
-        self.saved += 1
-        return True
-
-
 def make_fake_context(provider_insts=None, *, provider_module=None):
     """构造带配置与供应商管理器桩的插件上下文。
 
     传入 provider_module 时，load_provider/terminate_provider 模拟 AstrBot 真实行为：
     合并提供商源配置、构造当前模块实例并维护 insts 与 inst_map。
     """
-    from unittest.mock import AsyncMock
-
-    manager = SimpleNamespace(
-        provider_insts=provider_insts if provider_insts is not None else [],
-        inst_map={},
-        provider_sources_config=[],
-        load_provider=AsyncMock(),
-        terminate_provider=AsyncMock(),
-    )
+    context = WebApiContext()
+    manager = context.provider_manager
+    if provider_insts is not None:
+        manager.provider_insts = provider_insts
 
     if provider_module is not None:
 
@@ -1270,22 +1079,128 @@ def make_fake_context(provider_insts=None, *, provider_module=None):
         manager.load_provider = load_provider
         manager.terminate_provider = terminate_provider
 
-    config = FakeAstrBotConfig()
-    config["provider"] = []
-    # 与真实 AstrBot 相同：管理器与配置持有同一个列表引用
-    config["provider_sources"] = manager.provider_sources_config
-    context = SimpleNamespace(
-        service=ServiceRecorder(),
-        add_llm_tools=lambda *a, **k: None,
-        register_web_api=lambda *a, **k: None,
-        provider_manager=manager,
-        get_config=lambda: config,
-    )
-    return context, config, manager
+    return context, context.get_config(), manager
 
 
 
 class PluginRegistrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_adapter_registration_failure_prevents_service_publication(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            provider_stubs() as (llm_provider, _),
+            plugin_modules(Path(tmp)) as (main, _),
+        ):
+            context = WebApiContext()
+            plugin = main.Main(context, {})
+            self.addAsyncCleanup(plugin.terminate)
+            with patch.object(llm_provider, "register_provider_adapter", side_effect=ValueError("invalid adapter")):
+                with self.assertRaisesRegex(ValueError, "invalid adapter"):
+                    await plugin.initialize()
+            self.assertFalse(plugin._started)
+            self.assertTrue(plugin._client._client.is_closed)
+            self.assertEqual(context.service.registrations, [])
+            self.assertEqual(context.registered_web_apis, [])
+
+    async def test_failure_before_registration_preserves_running_owner(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            provider_stubs() as (adapter, _),
+            plugin_modules(Path(tmp)) as (main, _),
+        ):
+            context, _, manager = make_fake_context(provider_module=adapter)
+            active = main.Main(context, {})
+            await active.initialize()
+            self.addAsyncCleanup(active.terminate)
+            await manager.load_provider({"id": "active-model"})
+            native = manager.inst_map["active-model"]
+            metadata = adapter.provider_cls_map[adapter.PROVIDER_TYPE]
+            routes = list(context.registered_web_apis)
+            services = list(context.service.registrations)
+
+            failed = main.Main(context, {})
+            with patch.object(failed, "_sync_login_key", side_effect=RuntimeError("before register")):
+                with self.assertRaisesRegex(RuntimeError, "before register"):
+                    await failed.initialize()
+            await failed.terminate()
+            self.assertIs(manager.inst_map["active-model"], native)
+            self.assertEqual(manager.provider_insts, [native])
+            self.assertFalse(getattr(manager, main._PROVIDER_HOT_FLAG, False))
+            self.assertIs(adapter.provider_cls_map[adapter.PROVIDER_TYPE], metadata)
+            self.assertEqual(adapter._module_token_getter, active._provider_token)
+            self.assertEqual(adapter._module_http_observer, active._web_api.runtime_logs.record_http)
+            self.assertEqual(context.registered_web_apis, routes)
+            self.assertEqual(context.service.registrations, services)
+
+    async def test_late_terminate_preserves_replacement_and_foreign_instance(self):
+        from astrbot_plugin_mmx_cli_tool.mmx.oauth import OAuthToken
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            provider_stubs() as (adapter, _),
+            plugin_modules(Path(tmp)) as (main, _),
+        ):
+            context, config, manager = make_fake_context(provider_module=adapter)
+            config["provider_sources"].append({"id": adapter.PROVIDER_ID, "type": "other"})
+            old = main.Main(context, {"api_key": ["k"]})
+            old._token_store.save(OAuthToken("offline", "r", 9e9, login_epoch="epoch"))
+            await old.initialize()
+            self.addAsyncCleanup(old.terminate)
+            old_runtime = old._llm_provider
+            old_runtime.terminate = AsyncMock(wraps=old_runtime.terminate)
+            foreign = SimpleNamespace(
+                provider_config={"type": adapter.PROVIDER_TYPE, "id": "foreign"},
+                terminate=AsyncMock(),
+            )
+            manager.inst_map["foreign"] = foreign
+            manager.provider_insts.append(foreign)
+
+            new = main.Main(context, {"api_key": ["k"]})
+            await new.initialize()
+            self.addAsyncCleanup(new.terminate)
+            await manager.load_provider({"id": "new-model"})
+            native = manager.inst_map["new-model"]
+            await old.terminate()
+            old_runtime.terminate.assert_awaited_once()
+            self.assertIsNot(new._llm_provider, old_runtime)
+            self.assertIs(manager.inst_map[adapter.PROVIDER_ID], new._llm_provider)
+            self.assertIs(manager.inst_map["new-model"], native)
+            self.assertTrue(adapter.owns_provider_adapter_type(new))
+            self.assertEqual(adapter._module_token_getter, new._provider_token)
+            self.assertEqual(adapter._module_http_observer, new._web_api.runtime_logs.record_http)
+            self.assertTrue(all(route[1].__self__ is new._web_api for route in context.registered_web_apis))
+            self.assertFalse(getattr(manager, main._PROVIDER_HOT_FLAG, False))
+            await new.terminate()
+            self.assertEqual(manager.inst_map, {"foreign": foreign})
+            self.assertEqual(manager.provider_insts, [foreign])
+            foreign.terminate.assert_not_awaited()
+            self.assertTrue(getattr(manager, main._PROVIDER_HOT_FLAG, False))
+            self.assertNotIn(adapter.PROVIDER_TYPE, adapter.provider_cls_map)
+            self.assertIsNone(adapter._module_http_observer)
+
+    async def test_foreign_runtime_id_survives_failed_fallback(self):
+        from astrbot_plugin_mmx_cli_tool.mmx.oauth import OAuthToken
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            provider_stubs() as (adapter, _),
+            plugin_modules(Path(tmp)) as (main, _),
+        ):
+            context, config, manager = make_fake_context()
+            pid = adapter.PROVIDER_ID
+            config["provider_sources"].append({"id": pid, "type": "other"})
+            foreign = SimpleNamespace(provider_config={"id": pid, "type": "other"}, terminate=AsyncMock())
+            manager.provider_insts.append(foreign)
+            manager.inst_map[pid] = foreign
+            plugin = main.Main(context, {"api_key": ["k"]})
+            plugin._token_store.save(OAuthToken("offline", "r", 9e9, login_epoch="epoch"))
+            with self.assertRaisesRegex(ValueError, pid):
+                await plugin.initialize()
+            self.assertEqual(context.service.registrations, [])
+            self.assertEqual(manager.provider_insts, [foreign])
+            self.assertIs(manager.inst_map[pid], foreign)
+            foreign.terminate.assert_not_awaited()
+            self.assertNotIn(adapter.PROVIDER_TYPE, adapter.provider_cls_map)
+
     async def test_register_and_unregister_lifecycle(self):
         with provider_stubs() as (llm_provider, _):
             with tempfile.TemporaryDirectory() as tmp:
@@ -1520,7 +1435,7 @@ class ProviderSourceTests(unittest.IsolatedAsyncioTestCase):
                     plugin = main.Main(context, {"api_key": ["k"]})
                     await plugin.initialize()
                     self.assertIsNone(plugin._llm_provider)
-                    llm_provider.set_token_source(lambda: "tok")
+                    self.assertEqual(llm_provider._module_token_getter, plugin._provider_token)
                     await plugin.terminate()
                     self.assertEqual(llm_provider._module_token_getter(), "")
                     self.assertIsNone(llm_provider._module_credentials_getter)
@@ -1536,7 +1451,7 @@ class ProviderSourceTests(unittest.IsolatedAsyncioTestCase):
                     await plugin.initialize()
 
                     with patch.object(
-                        llm_provider,
+                        main,
                         "clear_token_source",
                         side_effect=RuntimeError("boom-clear"),
                     ):
@@ -1545,8 +1460,8 @@ class ProviderSourceTests(unittest.IsolatedAsyncioTestCase):
                     joined = "\n".join(logs.output)
                     self.assertIn("清理模块级令牌来源失败", joined)
                     self.assertIn("boom-clear", joined)
-                    # 清理失败不影响适配器注销
-                    self.assertIn("已注销 MiniMax Code 供应商适配器", joined)
+                    self.assertNotIn(llm_provider.PROVIDER_TYPE, llm_provider.provider_cls_map)
+                    self.assertFalse(any(m.type == llm_provider.PROVIDER_TYPE for m in llm_provider.provider_registry))
 
     async def test_occupied_foreign_source_skips_with_warning(self):
         with provider_stubs():
@@ -1585,7 +1500,9 @@ class ProviderSourceTests(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("no config")
 
             context.get_config = boom
-            await plugin._ensure_provider_source()
+            with self.assertRaisesRegex(RuntimeError, "no config"):
+                await plugin.initialize()
+            self.assertEqual(context.service.registrations, [])
             self.assertEqual(plugin._provider_source_state, "")
             self.assertEqual(plugin._provider_source_warning, "")
 
@@ -1708,15 +1625,14 @@ class ProviderSourceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(llm_provider._module_region(), "global")
 
 
-class LegacyModuleProviderStub:
-    """上一轮插件模块的 Provider 残留替身：同名类型、不同类对象。"""
-
-    def __init__(self, entry):
-        self.provider_config = {**entry, "type": "minimax_code"}
-        self.terminated = False
-
-    async def terminate(self):
-        self.terminated = True
+def legacy_module_provider(entry):
+    """从同一路径单独载入上一代适配器类，保留当前模块的注册和绑定。"""
+    spec = sys.modules["astrbot_plugin_mmx_cli_tool.mmx.llm_provider"].__spec__
+    previous = module_from_spec(spec)
+    spec.loader.exec_module(previous)
+    inst = previous.MiniMaxCodeProvider(dict(entry))
+    inst.terminate = AsyncMock(wraps=inst.terminate)
+    return inst
 
 
 class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -1739,7 +1655,7 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
         return entry
 
     def _place_stale(self, manager, *entries):
-        stale = [LegacyModuleProviderStub(entry) for entry in entries]
+        stale = [legacy_module_provider(entry) for entry in entries]
         for inst in stale:
             manager.provider_insts.append(inst)
             manager.inst_map[inst.provider_config["id"]] = inst
@@ -1778,7 +1694,7 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
                     self.assertEqual(plugin._provider_source_state, "disabled")
                     for inst in stale:
-                        self.assertTrue(inst.terminated)
+                        inst.terminate.assert_awaited_once()
                     self.assertIsNot(manager.inst_map.get(entry_a["id"]), stale[0])
                     self.assertIsNot(manager.inst_map.get(entry_b["id"]), stale[1])
                     fresh_a = manager.inst_map[entry_a["id"]]
@@ -1820,7 +1736,8 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("managed_by", source)
                     self.assertEqual(config.saved, 0)
                     self.assertEqual(config["provider_sources"], [source])
-                    self.assertTrue(all(inst.terminated for inst in stale))
+                    for inst in stale:
+                        inst.terminate.assert_awaited_once()
                     for entry in entries:
                         self.assertIsInstance(
                             manager.inst_map[entry["id"]],
@@ -1871,7 +1788,7 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     await plugin.initialize()
                     self.addAsyncCleanup(plugin.terminate)
 
-                    self.assertTrue(stale[0].terminated)
+                    stale[0].terminate.assert_awaited_once()
                     self.assertIs(manager.inst_map[entry_a["id"]], healthy)
                     self.assertIsInstance(
                         manager.inst_map[entry_b["id"]],
@@ -1964,8 +1881,8 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
                         {"id": "other_src", "type": "openai_chat_completion"}
                     )
                     # 改型前遗留的旧实例与已删除条目的残留
-                    legacy_changed = LegacyModuleProviderStub(entry_changed)
-                    legacy_gone = LegacyModuleProviderStub(
+                    legacy_changed = legacy_module_provider(entry_changed)
+                    legacy_gone = legacy_module_provider(
                         self._entry("Gone", "mmx_minimax_code")
                     )
                     for inst in (legacy_changed, legacy_gone):
@@ -1988,8 +1905,8 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
                         [inst for inst in manager.provider_insts if inst is not foreign],
                         [],
                     )
-                    self.assertTrue(legacy_changed.terminated)
-                    self.assertTrue(legacy_gone.terminated)
+                    legacy_changed.terminate.assert_awaited_once()
+                    legacy_gone.terminate.assert_awaited_once()
                     self.assertTrue(getattr(manager, main._PROVIDER_HOT_FLAG, False))
 
                     plugin2 = main.Main(context, {"api_key": ["k"]})
@@ -2090,14 +2007,15 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     entry = self._entry("MiniMax-M3.1-Flash")
                     config["provider"].append(entry)
                     setattr(manager, main._PROVIDER_HOT_FLAG, True)
-                    plugin = main.Main(context, {"api_key": ["k"]})
+                    plugin = main.Main(context, {"auto_create_provider_source": False})
                     real_load = manager.load_provider
 
                     async def failing_load(provider_config):
                         raise RuntimeError("boom")
 
                     manager.load_provider = failing_load
-                    await plugin._recover_provider_instances()
+                    await plugin.initialize()
+                    self.addAsyncCleanup(plugin.terminate)
                     # 加载失败：热标记保留，下次同步或显式恢复可重试
                     self.assertTrue(getattr(manager, main._PROVIDER_HOT_FLAG, False))
                     self.assertEqual(manager.inst_map, {})
@@ -2117,24 +2035,22 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     context, _, manager = make_fake_context()
                     entry_ok = self._entry("MiniMax-Ok", "src")
                     entry_bad = self._entry("MiniMax-Bad", "src")
-                    self._place_stale(manager, entry_ok, entry_bad)
-
-                    async def terminate_provider(pid):
-                        if pid == entry_bad["id"]:
-                            raise RuntimeError("boom")
-                        inst = manager.inst_map.pop(pid, None)
-                        if inst in manager.provider_insts:
-                            manager.provider_insts.remove(inst)
-
-                    manager.terminate_provider = terminate_provider
                     plugin = main.Main(context, {"api_key": ["k"]})
-                    with self.assertLogs("mmx-test", level="DEBUG") as logs:
+                    await plugin.initialize()
+                    self.addAsyncCleanup(plugin.terminate)
+                    _, bad = self._place_stale(manager, entry_ok, entry_bad)
+                    with (
+                        patch.object(bad, "terminate", side_effect=RuntimeError("boom")),
+                        self.assertLogs("mmx-test", level="DEBUG") as logs,
+                    ):
                         await plugin._sweep_native_provider_instances()
                     joined = "\n".join(logs.output)
                     self.assertIn("已终止 1 个旧 MiniMax Code 供应商实例", joined)
                     self.assertIn("1 个终止失败", joined)
                     self.assertIn("boom", joined)
                     self.assertIn(entry_bad["id"], manager.inst_map)
+                    await plugin.terminate()
+                    self.assertNotIn(entry_bad["id"], manager.inst_map)
                     self.assertTrue(getattr(manager, main._PROVIDER_HOT_FLAG, False))
 
     async def test_disabled_source_models_are_not_reloaded(self):

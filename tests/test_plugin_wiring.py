@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from support import Event, File, Record, Reply, plugin_modules
+from support import Event, File, Record, Reply, WebApiContext, plugin_modules
 
 
 class PluginWiringTests(unittest.IsolatedAsyncioTestCase):
@@ -16,8 +16,8 @@ class PluginWiringTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.main, self.tools = self.enterContext(plugin_modules(self.root))
-        self.registered = []
-        self.context = SimpleNamespace(add_llm_tools=lambda *tools: self.registered.extend(tools))
+        self.context = WebApiContext()
+        self.registered = self.context.llm_tools
         self.plugin = self.main.Main(self.context, {
             "api_key": ["test-key"], "default_speech_voice": "configured-voice",
             "default_speech_model": "speech-2.8-hd",

@@ -1,12 +1,14 @@
 name: Tests
 
-# 仅在代码或测试工作流变更时触发，文档与发版元数据改动不跑测试。
+# 代码、公开类型、插件元数据及工作台变更触发测试。
 on:
   push:
     branches: ['**']
     paths:
       - '*.py'
       - '**/*.py'
+      - '**/*.pyi'
+      - 'metadata.yaml'
       - 'web/**'
       - '!web/**/*.md'
       - '.github/workflows/tests.yml'
@@ -14,6 +16,8 @@ on:
     paths:
       - '*.py'
       - '**/*.py'
+      - '**/*.pyi'
+      - 'metadata.yaml'
       - 'web/**'
       - '!web/**/*.md'
       - '.github/workflows/tests.yml'
@@ -44,3 +48,22 @@ jobs:
         run: python -m pip install "httpx==${{ matrix.httpx }}"
       - name: Run offline regression tests
         run: python -B -m unittest discover -s tests -v
+
+  native-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install AstrBot 4.30.4
+        run: python -m pip install "astrbot==4.30.4"
+      - name: Run native host tests in separate processes
+        env:
+          ASTRBOT_ROOT: ${{ runner.temp }}/mmx-astrbot
+          ASTRBOT_RELOAD: "0"
+        run: |
+          python -B -m unittest discover -s tests -p native_discovery.py -v
+          python -B -m unittest discover -s tests -p native_llm_payload.py -v
+          python -B -m unittest discover -s tests -p native_background.py -v

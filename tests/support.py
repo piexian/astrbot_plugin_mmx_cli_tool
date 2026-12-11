@@ -6,10 +6,12 @@ import ast
 import importlib
 import logging
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+
+import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -249,6 +251,20 @@ class ServiceRecorder:
         self.registrations.extend(registrations)
 
 
+class FakeAstrBotConfig(dict):
+    """AstrBotConfig 桩：记录 save_config_async 调用次数。"""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.saved = 0
+
+    async def save_config_async(self, replace_config=None, *, indent: int = 2) -> bool:
+        if replace_config:
+            self.update(replace_config)
+        self.saved += 1
+        return True
+
+
 class WebApiContext:
     """支持 register_web_api / registered_web_apis 的 Context 替身。"""
 
@@ -256,6 +272,15 @@ class WebApiContext:
         self.service = ServiceRecorder()
         self.registered_web_apis = []
         self.llm_tools = []
+        self._config = FakeAstrBotConfig(provider=[], provider_sources=[])
+        self.provider_manager = SimpleNamespace(
+            provider_sources_config=self._config["provider_sources"],
+            provider_insts=[], inst_map={},
+            load_provider=AsyncMock(), terminate_provider=AsyncMock(),
+        )
+
+    def get_config(self):
+        return self._config
 
     def add_llm_tools(self, *tools):
         self.llm_tools.extend(tools)
@@ -273,6 +298,201 @@ class WebApiContext:
                 return api[1]
         raise KeyError(route)
 
+
+class ProviderMetaStub:
+    def __init__(self, id, model, type, provider_type=None):
+        self.id = id
+        self.model = model
+        self.type = type
+        self.provider_type = provider_type
+
+
+class ProviderTypeStub:
+    CHAT_COMPLETION = "chat_completion"
+
+
+class AsyncAnthropicStub:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+
+
+class AuthenticationErrorStub(Exception):
+    pass
+
+
+PROVIDER_ANTHROPIC_BEHAVIOR = {
+    "text_chat": None,  # (callable | None)
+    "text_chat_stream": None,
+}
+
+
+def make_provider_anthropic_stub():
+    class ProviderAnthropicStub:
+        def __init__(
+            self, provider_config, provider_settings, *, use_api_key: bool = True
+        ):
+            self.provider_config = provider_config
+            self.used_api_key = use_api_key
+            api_base = str(provider_config.get("api_base", "") or "").strip()
+            self.base_url = (api_base or "https://api.anthropic.com").rstrip("/")
+            self.base_url = self.base_url.removesuffix("/v1")
+            self.timeout = provider_config.get("timeout", 120)
+            self.request_headers = {}
+            self.custom_headers = self.request_headers
+            self.captured_queries = []
+            self.thinking_config = provider_config.get("anth_thinking_config", {})
+            self.set_model(provider_config.get("model", "unknown"))
+
+        def set_model(self, model_name):
+            self.model_name = model_name
+
+        def get_model(self):
+            return self.model_name
+
+        def _create_http_client(self, provider_config):
+            return None
+
+        def resolve_request_headers(self, **kwargs):
+            return {}
+
+        def _stub_extra_body(self):
+            extra = self.provider_config.get("custom_extra_body")
+            return dict(extra) if isinstance(extra, dict) else {}
+
+        def _apply_thinking_config(self, payloads):
+            thinking_type = self.thinking_config.get("type", "")
+            if thinking_type == "adaptive":
+                payloads["thinking"] = {"type": "adaptive"}
+                effort = self.thinking_config.get("effort", "")
+                output_cfg = dict(payloads.get("output_config", {}))
+                if effort:
+                    output_cfg["effort"] = effort
+                if output_cfg:
+                    payloads["output_config"] = output_cfg
+            elif not thinking_type and self.thinking_config.get("budget"):
+                payloads["thinking"] = {
+                    "budget_tokens": self.thinking_config.get("budget"),
+                    "type": "enabled",
+                }
+
+        async def _query(self, payloads, tools, **kwargs):
+            self._apply_thinking_config(payloads)
+            self.captured_queries.append(
+                {
+                    "payloads": payloads,
+                    "extra_body": self._stub_extra_body(),
+                    "tools": tools,
+                    "kwargs": kwargs,
+                }
+            )
+            return SimpleNamespace(content=[], id="stub", usage=None)
+
+        async def _query_stream(self, payloads, tools, **kwargs):
+            self._apply_thinking_config(payloads)
+            self.captured_queries.append(
+                {
+                    "payloads": payloads,
+                    "extra_body": self._stub_extra_body(),
+                    "tools": tools,
+                    "kwargs": kwargs,
+                }
+            )
+            yield "chunk"
+
+        async def terminate(self):
+            await self.client.kwargs["http_client"].aclose()
+
+        async def text_chat(self, *args, **kwargs):
+            behavior = PROVIDER_ANTHROPIC_BEHAVIOR["text_chat"]
+            if behavior is None:
+                raise NotImplementedError
+            return await behavior(*args, **kwargs)
+
+        async def text_chat_stream(self, *args, **kwargs):
+            behavior = PROVIDER_ANTHROPIC_BEHAVIOR["text_chat_stream"]
+            if behavior is None:
+                raise NotImplementedError
+                yield  # pragma: no cover
+            async for chunk in behavior(*args, **kwargs):
+                yield chunk
+
+    return ProviderAnthropicStub
+
+
+@contextmanager
+def provider_stubs():
+    """补齐 llm_provider 依赖的 astrbot/anthropic 模块桩。"""
+    entities = ModuleType("astrbot.core.provider.entities")
+    entities.ProviderMeta = ProviderMetaStub
+    entities.ProviderType = ProviderTypeStub
+    sources_pkg = ModuleType("astrbot.core.provider.sources")
+    anthropic_source = ModuleType("astrbot.core.provider.sources.anthropic_source")
+    anthropic_source.ProviderAnthropic = make_provider_anthropic_stub()
+    register_mod = ModuleType("astrbot.core.provider.register")
+    register_mod.provider_cls_map = {}
+    register_mod.provider_registry = []
+
+    def _fake_register_adapter(
+        type_name,
+        desc,
+        provider_type=None,
+        default_config_tmpl=None,
+        provider_display_name=None,
+    ):
+        def decorator(cls):
+            if default_config_tmpl is not None:
+                default_config_tmpl.setdefault("type", type_name)
+            meta = SimpleNamespace(
+                cls_type=cls,
+                type=type_name,
+                desc=desc,
+                default_config_tmpl=default_config_tmpl,
+                provider_display_name=provider_display_name,
+            )
+            register_mod.provider_registry.append(meta)
+            register_mod.provider_cls_map[type_name] = meta
+            return cls
+
+        return decorator
+
+    register_mod.register_provider_adapter = _fake_register_adapter
+    anthropic_mod = ModuleType("anthropic")
+    anthropic_mod.AsyncAnthropic = AsyncAnthropicStub
+    anthropic_mod.AuthenticationError = AuthenticationErrorStub
+    anthropic_base_client = ModuleType("anthropic._base_client")
+    anthropic_base_client.httpx = httpx
+    anthropic_mod._base_client = anthropic_base_client
+    names = (
+        "astrbot",
+        "astrbot.api",
+        "astrbot.core",
+        "astrbot.core.provider",
+    )
+    modules = {name: ModuleType(name) for name in names}
+    modules["astrbot.api"].logger = test_logger
+    modules.update(
+        {
+            "astrbot.core.provider.entities": entities,
+            "astrbot.core.provider.sources": sources_pkg,
+            "astrbot.core.provider.sources.anthropic_source": anthropic_source,
+            "astrbot.core.provider.register": register_mod,
+            "anthropic": anthropic_mod,
+            "anthropic._base_client": anthropic_base_client,
+        }
+    )
+    saved_behavior = dict(PROVIDER_ANTHROPIC_BEHAVIOR)
+    try:
+        with patch.dict(sys.modules, modules):
+            sys.modules.pop("astrbot_plugin_mmx_cli_tool.mmx.llm_provider", None)
+            import astrbot_plugin_mmx_cli_tool.mmx.llm_provider as llm_provider
+
+            yield llm_provider, anthropic_source.ProviderAnthropic
+    finally:
+        PROVIDER_ANTHROPIC_BEHAVIOR.clear()
+        PROVIDER_ANTHROPIC_BEHAVIOR.update(saved_behavior)
+        sys.modules.pop("astrbot_plugin_mmx_cli_tool.mmx.llm_provider", None)
+
+
 @contextmanager
 def plugin_modules(root: Path):
     names = (
@@ -282,15 +502,23 @@ def plugin_modules(root: Path):
         "astrbot.core.resource_settings",
         "astrbot.api.web",
         "astrbot.core.message.components", "astrbot.core.utils", "astrbot.core.utils.astrbot_path",
+        "astrbot.core.utils.io", "astrbot.core.utils.quoted_message_parser",
     )
     modules = {name: ModuleType(name) for name in names}
     api = modules["astrbot.api"]
     api.FunctionTool = Tool
     api.logger = test_logger
-    api.AstrBotConfig = dict
+    api.AstrBotConfig = FakeAstrBotConfig
     api.star = modules["astrbot.api.star"]
     api.star.Star, api.star.Context = Star, WebApiContext
     api.star.service_contract = decorator
+
+    def get_data_dir(plugin_name):
+        path = root / "plugin_data" / plugin_name
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    api.star.StarTools = SimpleNamespace(get_data_dir=get_data_dir)
     modules["astrbot.api.event"].AstrMessageEvent = Event
     modules["astrbot.api.event"].filter = SimpleNamespace(
         command_group=command_group, permission_type=decorator,
@@ -309,7 +537,8 @@ def plugin_modules(root: Path):
     components.Record, components.File, components.Reply = Record, File, Reply
     components.Video, components.Image = Component, Component
     paths = modules["astrbot.core.utils.astrbot_path"]
-    paths.get_astrbot_data_path = lambda: str(root)
+    modules["astrbot.core.utils.io"].download_image_by_url = AsyncMock(side_effect=OSError("offline"))
+    modules["astrbot.core.utils.quoted_message_parser"].extract_quoted_message_images = AsyncMock(return_value=[])
     paths.get_astrbot_temp_path = lambda: str(root / "temp")
     web = modules["astrbot.api.web"]
     web.request = web_request
@@ -318,7 +547,10 @@ def plugin_modules(root: Path):
     web.file_response = file_response
     web.stream_response = stream_response
     web_request.reset()
-    with patch.dict(sys.modules, modules):
+    with ExitStack() as stack:
+        if "astrbot.core.provider.register" not in sys.modules:
+            stack.enter_context(provider_stubs())
+        stack.enter_context(patch.dict(sys.modules, modules))
         main = importlib.import_module("astrbot_plugin_mmx_cli_tool.main")
         tools = importlib.import_module("astrbot_plugin_mmx_cli_tool.tools")
         yield main, tools

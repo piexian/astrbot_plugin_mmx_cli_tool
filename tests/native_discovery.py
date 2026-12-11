@@ -13,32 +13,150 @@ from unittest.mock import patch
 
 
 class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
-    async def test_native_publication_acquisition_loss_and_reload(self):
-        checkout = Path(__file__).resolve().parents[1]
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(chdir(root))
-        self.enterContext(patch.dict(os.environ, ASTRBOT_ROOT=str(root), ASTRBOT_RELOAD="0"))
-        self.enterContext(patch.object(sys, "path", [str(checkout.parent), *sys.path]))
+    @classmethod
+    def setUpClass(cls):
+        cls.checkout = Path(__file__).resolve().parents[1]
+        cls.root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.enterClassContext(chdir(cls.root))
+        cls.enterClassContext(patch.dict(os.environ, ASTRBOT_ROOT=str(cls.root), ASTRBOT_RELOAD="0"))
+        cls.enterClassContext(patch.object(sys, "path", [str(cls.checkout.parent), *sys.path]))
 
-        from astrbot.api.star import Context, ServiceRequirement, ServiceUnavailableError, requires_services
+    async def asyncSetUp(self):
+        from astrbot.api.star import Context
         from astrbot.core import astrbot_config
-        from astrbot.core.provider.func_tool_manager import FunctionToolManager
-        from astrbot.core.star.star import StarMetadata
+        from astrbot.core.provider.manager import ProviderManager
         from astrbot.core.star.star_manager import PluginManager
-        from astrbot.core.utils.plugin_scope import plugin_scope
-        from astrbot_plugin_mmx_cli_tool.main import Main
-        from astrbot_plugin_mmx_cli_tool.service_protocol import MiniMaxProtocol
 
-        context = Context(
+        self.providers = ProviderManager(
+            SimpleNamespace(confs={"default": astrbot_config}), None, SimpleNamespace(default_persona="")
+        )
+
+        self.context = Context(
             event_queue=asyncio.Queue(), config=astrbot_config, db=None,
-            provider_manager=SimpleNamespace(llm_tools=FunctionToolManager(), provider_insts=[], inst_map={}),
+            provider_manager=self.providers,
             platform_manager=None, conversation_manager=None, message_history_manager=None,
             persona_manager=None, astrbot_config_mgr=None, knowledge_base_manager=None, cron_manager=None,
         )
-        manager = PluginManager(context, astrbot_config)
-        registry = context.service
-        provider_id, service_id = "piexian/astrbot_plugin_mmx_cli_tool", "minimax"
-        ids = provider_id, service_id
+        self.manager = PluginManager(self.context, astrbot_config)
+        self.ids = "piexian/astrbot_plugin_mmx_cli_tool", "minimax"
+
+    def new_provider(self, keys):
+        from astrbot.core.utils.plugin_scope import plugin_scope
+        from astrbot_plugin_mmx_cli_tool.main import Main
+
+        owner = self.manager._load_plugin_metadata(str(self.checkout))
+        self.assertEqual(self.ids[0], owner.plugin_id)
+        self.assertEqual([self.ids[1]], owner.services)
+        owner.star_cls_type = Main
+        with plugin_scope(owner.plugin_id):
+            owner.star_cls = Main(self.context, {"api_key": keys, "auto_create_provider_source": False})
+        self.assertEqual(self.root / "data/plugin_data/astrbot_plugin_mmx_cli_tool", owner.star_cls._plugin_data_dir)
+        self.assertEqual(self.root / "data/temp", owner.star_cls._cache_dir)
+        self.assertTrue(owner.star_cls._plugin_data_dir.is_dir())
+        self.assertTrue(owner.star_cls._cache_dir.is_dir())
+        self.addAsyncCleanup(self.manager._terminate_plugin, owner)
+        return owner
+
+    async def load_native_model(self):
+        config = self.context.get_config()
+        source = {
+            "id": "test-source", "type": "minimax_code", "provider_type": "chat_completion",
+            "enable": True, "key": [],
+        }
+        model = {
+            "id": "test-model", "provider_source_id": source["id"],
+            "model": "MiniMax-M3", "enable": True,
+        }
+        for entries, entry in ((config["provider_sources"], source), (config["provider"], model)):
+            entries.append(entry)
+            self.addCleanup(entries.remove, entry)
+        await self.providers.load_provider(model)
+        return self.providers.inst_map[model["id"]]
+
+    async def test_foreign_adapter_blocks_publication_without_losing_its_instance(self):
+        from astrbot.core.provider.register import provider_cls_map, provider_registry, register_provider_adapter
+        from astrbot.core.utils.plugin_scope import plugin_scope
+        from astrbot_plugin_mmx_cli_tool.mmx import llm_provider as adapter
+
+        kind = adapter.PROVIDER_TYPE
+
+        @register_provider_adapter(kind, "foreign adapter")
+        class OtherProvider(adapter.MiniMaxCodeProvider):
+            pass
+
+        meta = provider_cls_map[kind]
+        self.addCleanup(provider_cls_map.pop, kind, None)
+        self.addCleanup(provider_registry.remove, meta)
+        foreign = await self.load_native_model()
+        self.addAsyncCleanup(self.providers.terminate_provider, "test-model")
+        self.assertIs(type(foreign), OtherProvider)
+        with self.assertRaisesRegex(ValueError, kind):
+            adapter.register_provider_adapter_type()
+        adapter.unregister_provider_adapter_type()
+        owner = self.new_provider([])
+        registry = self.context.service
+        with self.assertRaisesRegex(ValueError, kind):
+            with plugin_scope(owner.plugin_id), registry._lifecycle(owner):
+                await owner.star_cls.initialize()
+        await owner.star_cls.terminate()
+        self.assertFalse(registry.probe(*self.ids))
+        self.assertIs(provider_cls_map[kind], meta)
+        self.assertIs(next(m for m in provider_registry if m.type == kind), meta)
+        self.assertIs(self.providers.inst_map["test-model"], foreign)
+        self.assertEqual(self.providers.provider_insts, [foreign])
+        self.assertIs(self.providers.curr_provider_inst, foreign)
+        self.assertFalse(foreign.client.is_closed())
+
+    async def test_takeover_while_old_native_model_is_closing(self):
+        from astrbot.core.utils.plugin_scope import plugin_scope
+        from astrbot_plugin_mmx_cli_tool.mmx import llm_provider as adapter
+
+        registry = self.context.service
+        old = self.new_provider([])
+        with self.assertRaisesRegex(RuntimeError, "aborted load"):
+            with plugin_scope(old.plugin_id), registry._lifecycle(old):
+                await old.star_cls.initialize()
+                raise RuntimeError("aborted load")
+        first = await self.load_native_model()
+        closing, resume = asyncio.Event(), asyncio.Event()
+        terminate = first.terminate
+
+        async def delayed_close():
+            closing.set()
+            await resume.wait()
+            await terminate()
+
+        with patch.object(first, "terminate", delayed_close):
+            unloading = asyncio.create_task(old.star_cls.terminate())
+            try:
+                await asyncio.wait_for(closing.wait(), 2)
+                new = self.new_provider([])
+                with plugin_scope(new.plugin_id), registry._lifecycle(new):
+                    await new.star_cls.initialize()
+                second = self.providers.inst_map["test-model"]
+            finally:
+                resume.set()
+                await unloading
+        self.assertTrue(first.client.is_closed())
+        self.assertFalse(second.client.is_closed())
+        self.assertIs(self.providers.inst_map["test-model"], second)
+        self.assertEqual(self.providers.provider_insts, [second])
+        self.assertIs(self.providers.curr_provider_inst, second)
+        self.assertTrue(adapter.owns_provider_adapter_type(new.star_cls))
+        self.assertTrue(registry.probe(*self.ids))
+        await self.manager._terminate_plugin(new)
+        self.assertTrue(second.client.is_closed())
+        self.assertNotIn("test-model", self.providers.inst_map)
+
+    async def test_native_publication_acquisition_loss_and_reload(self):
+        from astrbot.api.star import ServiceRequirement, ServiceUnavailableError, requires_services
+        from astrbot.core.star.star import StarMetadata
+        from astrbot.core.utils.plugin_scope import plugin_scope
+        from astrbot_plugin_mmx_cli_tool.service_protocol import MiniMaxProtocol
+
+        manager, registry = self.manager, self.context.service
+        ids = self.ids
+        provider_id, _ = ids
         ready, lost = asyncio.Event(), asyncio.Event()
 
         @requires_services([ServiceRequirement("minimax", *ids)])
@@ -55,18 +173,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             registry.attach(consumer)
         self.addAsyncCleanup(manager._terminate_plugin, consumer_meta)
 
-        def new_provider(keys):
-            owner = manager._load_plugin_metadata(str(checkout))
-            self.assertEqual(provider_id, owner.plugin_id)
-            self.assertEqual([service_id], owner.services)
-            owner.star_cls_type = Main
-            with plugin_scope(owner.plugin_id):
-                owner.star_cls = Main(context, {"api_key": keys, "auto_create_provider_source": False})
-            self.assertTrue(owner.star_cls._plugin_data_dir.is_relative_to(root))
-            self.addAsyncCleanup(manager._terminate_plugin, owner)
-            return owner
-
-        failed = new_provider([])
+        failed = self.new_provider([])
         with self.assertRaisesRegex(RuntimeError, "initialization failed"):
             with plugin_scope(provider_id), registry._lifecycle(failed):
                 await failed.star_cls.initialize()
@@ -78,7 +185,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await registry.require(*ids, timeout=0)
         await manager._terminate_plugin(failed)
 
-        owner = new_provider([])
+        owner = self.new_provider([])
         with plugin_scope(provider_id), registry._lifecycle(owner):
             await owner.star_cls.initialize()
             self.assertFalse(registry.probe(*ids))
@@ -109,7 +216,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 await query()
 
         ready.clear()
-        replacement = new_provider(["offline-placeholder"])
+        replacement = self.new_provider(["offline-placeholder"])
         with plugin_scope(provider_id), registry._lifecycle(replacement):
             await replacement.star_cls.initialize()
         await asyncio.wait_for(ready.wait(), 2)

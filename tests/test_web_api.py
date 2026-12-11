@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sys
@@ -14,7 +15,7 @@ from unittest.mock import AsyncMock, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from support import Event, UploadFile, WebApiContext, plugin_modules, web_request
+from support import Event, FakeAstrBotConfig, UploadFile, WebApiContext, plugin_modules, web_request
 
 from astrbot_plugin_mmx_cli_tool.mmx.canvas_store import (
     MAX_APPLIED_OPERATIONS,
@@ -83,7 +84,7 @@ class WebApiTests(unittest.IsolatedAsyncioTestCase):
         self.context = WebApiContext()
         self.plugin = self.main.Main(
             self.context,
-            {"api_key": ["sk-test-key"], "region": "cn", "thinking_effort": "high"},
+            FakeAstrBotConfig(api_key=["sk-test-key"], region="cn", thinking_effort="high"),
         )
         await self.plugin.initialize()
         self.addAsyncCleanup(self.plugin.terminate)
@@ -112,8 +113,12 @@ class WebApiTests(unittest.IsolatedAsyncioTestCase):
         other = ("OTHER/status", lambda: {}, ["GET"], "其他插件")
         self.context.registered_web_apis.append(other)
         handler = self.context.handler(f"{PREFIX}/status")
+        new_handler = AsyncMock(return_value={"replacement": True})
+        self.context.register_web_api(f"{PREFIX}/status", new_handler, ["GET"], "新实例")
         await self.web.close()
-        self.assertEqual(self.context.registered_web_apis, [other])
+        self.assertEqual(len(self.context.registered_web_apis), 2)
+        self.assertIn(other, self.context.registered_web_apis)
+        self.assertIs(self.context.handler(f"{PREFIX}/status"), new_handler)
         response = await handler()
         self.assertEqual(response.status_code, 503)
 
@@ -650,6 +655,40 @@ class WebApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin._api_key_store.load("epoch-1"), "")
         self.plugin._sync_login_key.assert_awaited_once_with()
 
+    async def test_unload_joins_web_poll_once_before_closing_http(self):
+        polling, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def poll(*args, **kwargs):
+            polling.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelling.set()
+                await release.wait()
+
+        self.plugin._oauth.start_device_authorization = AsyncMock(return_value=DeviceAuthInfo(
+            device_code="device", user_code="code", code_verifier="verifier",
+            verification_uri="https://example.test", verification_uri_complete="https://example.test/device",
+            expires_in=120,
+        ))
+        self.plugin._oauth.poll_device_token = poll
+        started = await self.call("oauth/start")
+        task = self.web._login_sessions[started["session_id"]].task
+        await asyncio.wait_for(polling.wait(), 2)
+        self.web.cancel_login_sessions = AsyncMock(wraps=self.web.cancel_login_sessions)
+        closing = asyncio.create_task(self.plugin.terminate())
+        clients = (self.plugin._oauth._http, self.plugin._matrix_media._http, self.plugin._client._client)
+        try:
+            await asyncio.wait_for(cancelling.wait(), 2)
+            self.assertFalse(closing.done())
+            self.assertFalse(any(client.is_closed for client in clients))
+        finally:
+            release.set()
+            await closing
+        self.web.cancel_login_sessions.assert_awaited_once_with()
+        self.assertTrue(task.cancelled())
+        self.assertTrue(all(client.is_closed for client in clients))
+
     async def test_oauth_denied_status_and_unknown_session(self):
         auth = DeviceAuthInfo(
             device_code="d",
@@ -679,8 +718,13 @@ class WebApiTests(unittest.IsolatedAsyncioTestCase):
         result = await self.call("config/effort")
         self.assertEqual(result["thinking_effort"], "max")
         self.assertTrue(result["ok"])
+        self.assertIs(result["persisted"], True)
         self.assertEqual(self.plugin._thinking_effort, "max")
         self.assertEqual(self.plugin._config["thinking_effort"], "max")
+
+        self.plugin._config.save_config_async = AsyncMock(return_value=False)
+        self.assertIs((await self.call("config/effort"))["persisted"], False)
+        self.plugin._config.save_config_async.assert_awaited_once_with()
 
         web_request.reset(body={"thinking_effort": "ultra"})
         response = await self.call("config/effort")

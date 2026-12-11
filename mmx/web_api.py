@@ -23,6 +23,7 @@ from astrbot.api import logger
 from astrbot.api.web import error_response, file_response, request, stream_response
 
 from .canvas_store import CanvasStore, CanvasStoreError
+from .llm_provider import clear_http_observer, set_http_observer
 from .endpoints import OAUTH_CLIENT_ID
 from .errors import ErrorCategory, MiniMaxError, friendly_message
 from .media_transfer import IMAGE_EXTENSIONS, MediaTransferError, guess_mime_type
@@ -397,7 +398,6 @@ class MCodeWebAPI:
             ),
         )
         self._login_sessions: dict[str, LoginSession] = {}
-        self._registered: list[tuple[str, tuple[str, ...]]] = []
         self._closed = False
 
     def _on_runtime_entry(self, entry: dict[str, Any]) -> None:
@@ -416,49 +416,33 @@ class MCodeWebAPI:
 
     def _bind_http_observers(self, observer: Callable[..., Any] | None) -> None:
         plugin = self._plugin
-        for attr in ("_client", "_oauth", "_matrix_media"):
-            target = getattr(plugin, attr, None)
-            setter = getattr(target, "set_http_observer", None)
-            if callable(setter):
-                setter(observer)
-        try:
-            from . import llm_provider as _llm_provider
-
-            _llm_provider.set_http_observer(observer)
-        except Exception:  # noqa: BLE001 - llm_provider 可选
-            pass
+        for client in (plugin._client, plugin._oauth, plugin._matrix_media):
+            client.set_http_observer(observer)
+        if observer is None:
+            clear_http_observer(self._runtime_logs.record_http)
+        else:
+            set_http_observer(observer)
 
     def register(self) -> None:
-        """批量注册路由；宿主不支持 register_web_api 时降级为仅聊天指令。"""
+        """注册本实例的工作台路由和日志观察器。"""
         self._runtime_logs.attach()
         self._bind_http_observers(self._runtime_logs.record_http)
         context = self._plugin.context
-        register = getattr(context, "register_web_api", None)
-        if not callable(register):
-            logger.warning(
-                "[mmx-web] 当前 AstrBot 版本不支持 register_web_api，工作台不可用"
-            )
-            return
         for endpoint, handler_name, methods, desc in self.ROUTES:
             route = f"{API_PREFIX}/{endpoint}"
-            register(route, getattr(self, handler_name), methods, desc)
-            self._registered.append((route, tuple(methods)))
-        logger.info(f"[mmx-web] 已注册 {len(self._registered)} 条工作台 Web API 路由")
+            context.register_web_api(route, getattr(self, handler_name), methods, desc)
+        logger.info(f"[mmx-web] 已注册 {len(self.ROUTES)} 条工作台 Web API 路由")
 
     async def close(self) -> None:
         """注销本实例路由并停止后台轮询与 SSE 连接。"""
         self._closed = True
+        await self.cancel_login_sessions()
         self._bind_http_observers(None)
         self._runtime_logs.detach()
-        context = self._plugin.context
-        registered = getattr(context, "registered_web_apis", None)
-        if isinstance(registered, list) and self._registered:
-            owned = set(self._registered)
-            registered[:] = [
-                api for api in registered if (api[0], tuple(api[2])) not in owned
-            ]
-        self._registered.clear()
-        await self.cancel_login_sessions()
+        registered = self._plugin.context.registered_web_apis
+        registered[:] = [
+            api for api in registered if getattr(api[1], "__self__", None) is not self
+        ]
 
     # ---------------------------------------------------------------- 通用封装
 
@@ -1201,17 +1185,9 @@ class MCodeWebAPI:
         if effort not in EFFORT_LEVELS:
             raise BridgeError(f"thinking_effort 必须是 {'/'.join(EFFORT_LEVELS)} 之一")
         plugin._thinking_effort = effort
-        persisted = False
-        config = getattr(plugin, "_config", None)
-        if config is not None:
-            config["thinking_effort"] = effort
-            save_async = getattr(config, "save_config_async", None)
-            save = getattr(config, "save_config", None)
-            if callable(save_async):
-                persisted = bool(await save_async())
-            elif callable(save):
-                save()
-                persisted = True
+        config = plugin._config
+        config["thinking_effort"] = effort
+        persisted = await config.save_config_async()
         return {"ok": True, "thinking_effort": effort, "persisted": persisted}
 
     async def _handle_config_effort(self) -> Any:

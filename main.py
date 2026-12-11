@@ -24,10 +24,24 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.core.message import components as Comp
 from astrbot.core.message.components import Record, Video
 from astrbot.core.resource_settings import tool_ref
-from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from astrbot.api.util import SessionController, session_waiter
 from .mmx import MiniMaxClient
+from .mmx.llm_provider import (
+    API_BASE_PLACEHOLDER,
+    API_KEY_NOTICE,
+    MANAGED_BY,
+    MODEL_CONTEXT_TOKENS,
+    PROVIDER_ID,
+    PROVIDER_SOURCE_ID,
+    PROVIDER_TYPE,
+    MiniMaxCodeProvider,
+    clear_token_source,
+    owns_provider_adapter_type,
+    register_provider_adapter_type,
+    set_token_source,
+    unregister_provider_adapter_type,
+)
 from .mmx.plugin_service import MiniMaxService
 from .service_protocol import MiniMaxProtocol
 from .mmx.apis.image import ImageAPI
@@ -231,12 +245,7 @@ class Main(star.Star):
         self._default_speech_model = str(config.get("default_speech_model", "")).strip()
         self._default_speech_voice = str(config.get("default_speech_voice", "")).strip()
 
-        # 插件数据目录
-        _plugin_name = getattr(self, "name", None) or "astrbot_plugin_mmx_cli_tool"
-        self._plugin_data_dir = (
-            Path(get_astrbot_data_path()) / "plugin_data" / _plugin_name
-        )
-        self._plugin_data_dir.mkdir(parents=True, exist_ok=True)
+        self._plugin_data_dir = star.StarTools.get_data_dir("astrbot_plugin_mmx_cli_tool")
 
         # 缓存目录：生成的媒体文件只作中转，统一放 AstrBot 临时目录，无需自行清理
         self._cache_dir = Path(get_shared_temp_dir())
@@ -419,29 +428,14 @@ class Main(star.Star):
 
     async def initialize(self) -> None:
         self._service._check_closed()
-        # 先按登录账号补全 API Key，就绪状态才能反映真实可用性
-        await self._sync_login_key()
-        self._service._check_closed()
-        self._web_api = MCodeWebAPI(self)
-        self._web_api.register()
-        try:
-            from .mmx import llm_provider as _llm_module
-
-            if _llm_module.register_provider_adapter_type():
-                logger.info(
-                    "[mmx] 供应商类型 minimax_code 已注册进 AstrBot 适配器表："
-                    "WebUI「模型供应商 → 添加供应商」的类型下拉可选 MiniMax Code"
-                )
-            else:
-                logger.warning(
-                    "[mmx] MiniMax Code 供应商类型注册未生效（当前 AstrBot 版本可能不支持）"
-                )
-        except Exception as e:
-            logger.warning(f"[mmx] MiniMax Code 供应商类型注册失败: {e}")
-        try:
+        async with AsyncExitStack() as rollback:
+            rollback.push_async_callback(self.terminate)
+            # 先按登录账号补全 API Key，就绪状态才能反映真实可用性
+            await self._sync_login_key()
+            self._service._check_closed()
             self._ensure_token_login_epoch()
-            from .mmx.llm_provider import set_token_source
-
+            register_provider_adapter_type(self)
+            logger.info("[mmx] 已注册 MiniMax Code 供应商适配器")
             set_token_source(
                 self._provider_token,
                 self._provider_refresh,
@@ -449,21 +443,27 @@ class Main(star.Star):
                 region_getter=self._provider_region,
                 effort_getter=self._provider_effort,
             )
-        except Exception as e:
-            logger.warning(f"[mmx] LLM 运行时来源绑定失败: {e}")
-        await self._sync_provider_source()
-        self._service._check_closed()
-        self.context.service.provide((MiniMaxProtocol, self._service))
-        if self._auto_signin_enabled:
-            self._auto_signin_task = asyncio.create_task(self._auto_signin_loop())
-        self._started = True
-        self._ensure_key_quota_task()
-        self._service._initialize()
+            self._web_api = MCodeWebAPI(self)
+            self._web_api.register()
+            await self._sync_provider_source()
+            self._service._check_closed()
+            if not owns_provider_adapter_type(self):
+                raise ValueError(f"供应商类型 {PROVIDER_TYPE} 已被其他实例接管")
+            self.context.service.provide((MiniMaxProtocol, self._service))
+            if self._auto_signin_enabled:
+                self._auto_signin_task = asyncio.create_task(self._auto_signin_loop())
+            self._started = True
+            self._ensure_key_quota_task()
+            self._service._initialize()
+            rollback.pop_all()
 
     async def terminate(self) -> None:
         if self._terminate_task is None:
             self._service._begin_close()
             self._started = False
+            if owns_provider_adapter_type(self):
+                # 在最后一个模型退出实例表前标记热重载，供并行启动的新实例恢复配置。
+                setattr(self.context.provider_manager, _PROVIDER_HOT_FLAG, True)
             self._terminate_task = asyncio.create_task(self._terminate())
         await asyncio.shield(self._terminate_task)
 
@@ -473,31 +473,26 @@ class Main(star.Star):
             cleanup.push_async_callback(self._client.close)
             cleanup.push_async_callback(self._matrix_media.close)
             cleanup.push_async_callback(self._oauth.close)
+            cleanup.push_async_callback(self._stop_integrations)
             if self._web_api is not None:
                 cleanup.push_async_callback(self._web_api.close)
-            cleanup.push_async_callback(self._stop_integrations)
             await self._service._drain()
 
     async def _stop_integrations(self) -> None:
         await cancel_tasks(self._auto_signin_task, self._key_quota_task)
         self._auto_signin_task = self._key_quota_task = None
-        if self._web_api is not None:
-            await self._web_api.cancel_login_sessions()
-        await self._unregister_llm_provider()  # 仅回退路径的运行时实例需要注销
-        await self._sweep_native_provider_instances()
         try:
-            from .mmx import llm_provider as _llm_module
-        except Exception as e:
-            logger.warning(f"[mmx] 加载 llm_provider 模块失败，跳过供应商注销: {e}")
-        else:
-            # 无论是否走过运行时直注册，都清理模块级令牌/模型来源绑定
+            await self._unregister_llm_provider()
+            if owns_provider_adapter_type(self):
+                await self._sweep_native_provider_instances()
+        finally:
             try:
-                _llm_module.clear_token_source()
+                clear_token_source(self._provider_token)
             except Exception as e:
                 logger.warning(f"[mmx] 清理模块级令牌来源失败: {e}")
             try:
-                _llm_module.unregister_provider_adapter_type()
-                logger.info("[mmx] 已注销 MiniMax Code 供应商适配器")
+                if unregister_provider_adapter_type(self):
+                    logger.info("[mmx] 已注销 MiniMax Code 供应商适配器")
             except Exception as e:
                 logger.warning(f"[mmx] 注销 MiniMax Code 供应商适配器失败: {e}")
 
@@ -698,36 +693,29 @@ class Main(star.Star):
     async def _register_llm_provider(self) -> bool:
         """按登录账号注册或切换运行时 MiniMax Code 供应商。"""
         token = self._token_store.load()
-        if not token:
+        if not token or not owns_provider_adapter_type(self):
             return False
-        try:
-            if token.ensure_login_epoch():
-                self._token_store.save(token)
-            if self._llm_provider is not None:
-                if (
-                    self._llm_provider_login_epoch == token.login_epoch
-                    and self._llm_provider_region == token.region
-                ):
-                    return True
-                await self._unregister_llm_provider()
-            from .mmx.llm_provider import (
-                PROVIDER_ID,
-                MiniMaxCodeProvider,
-                set_token_source,
-            )
-
-            set_token_source(
-                self._provider_token,
-                self._provider_refresh,
-                credentials_getter=self._provider_credentials,
-                region_getter=self._provider_region,
-                effort_getter=self._provider_effort,
-            )
-        except Exception as e:
-            logger.warning(
-                f"[mmx] AstrBot 供应商 API 不可用，跳过 LLM Provider 注册: {e}"
-            )
-            return False
+        if token.ensure_login_epoch():
+            self._token_store.save(token)
+        manager = self.context.provider_manager
+        if self._llm_provider is not None:
+            if (
+                self._llm_provider_login_epoch == token.login_epoch
+                and self._llm_provider_region == token.region
+                and manager.inst_map.get(PROVIDER_ID) is self._llm_provider
+            ):
+                return True
+            await self._unregister_llm_provider()
+            if not owns_provider_adapter_type(self):
+                return False
+        previous = manager.inst_map.get(PROVIDER_ID)
+        if previous is not None:
+            previous_owner = getattr(previous, "_mmx_runtime_owner", None)
+            if (
+                type(previous) is not MiniMaxCodeProvider
+                or getattr(previous_owner, "_llm_provider", None) is not previous
+            ):
+                raise ValueError(f"供应商类型 {PROVIDER_TYPE} 的运行时 ID {PROVIDER_ID} 已被占用")
         provider = MiniMaxCodeProvider(
             region=token.region,
             token_getter=self._provider_token,
@@ -736,28 +724,34 @@ class Main(star.Star):
             region_getter=self._provider_region,
             effort_getter=self._provider_effort,
         )
+        provider._mmx_runtime_owner = self
         self._llm_provider = provider
         self._llm_provider_login_epoch = token.login_epoch
         self._llm_provider_region = token.region
         try:
-            manager = self.context.provider_manager
-            # 卸载旧实例（插件重载场景），避免同 id 重复注册
-            manager.provider_insts[:] = [
-                p
-                for p in manager.provider_insts
-                if getattr(p, "provider_config", {}).get("id") != PROVIDER_ID
-            ]
+            if previous is not None:
+                self._detach_provider_instance(previous)
             manager.provider_insts.append(provider)
             manager.inst_map[PROVIDER_ID] = provider
-        except Exception as e:
-            logger.warning(f"[mmx] LLM Provider 注册失败: {e}")
+        except Exception:
             await self._unregister_llm_provider()
-            return False
+            raise
         logger.info(
             f"[mmx] MiniMax Code LLM Provider 已注册（{PROVIDER_ID}），"
             "请在 WebUI 会话/Agent 设置中选择该供应商"
         )
         return True
+
+    def _detach_provider_instance(self, provider: MiniMaxCodeProvider) -> None:
+        manager = self.context.provider_manager
+        pid = provider.provider_config["id"]
+        if manager.inst_map.get(pid) is provider:
+            del manager.inst_map[pid]
+        manager.provider_insts[:] = [
+            inst for inst in manager.provider_insts if inst is not provider
+        ]
+        if getattr(manager, "curr_provider_inst", None) is provider:
+            manager.curr_provider_inst = None
 
     async def _unregister_llm_provider(self) -> None:
         provider = self._llm_provider
@@ -766,13 +760,7 @@ class Main(star.Star):
             self._llm_provider_region = ""
             return
         try:
-            from .mmx.llm_provider import PROVIDER_ID
-
-            manager = self.context.provider_manager
-            manager.provider_insts[:] = [
-                p for p in manager.provider_insts if p is not provider
-            ]
-            manager.inst_map.pop(PROVIDER_ID, None)
+            self._detach_provider_instance(provider)
         except Exception as e:
             logger.warning(f"[mmx] 注销运行时 LLM Provider 失败: {e}")
 
@@ -786,6 +774,8 @@ class Main(star.Star):
 
     async def _sync_provider_source(self) -> None:
         """按开关同步提供商源；开关只控制配置写入，不影响实例恢复。"""
+        if not owns_provider_adapter_type(self):
+            return
         if not self._auto_create_provider_source:
             self._provider_source_state = "disabled"
             self._provider_source_warning = ""
@@ -804,25 +794,8 @@ class Main(star.Star):
         """
         self._provider_source_warning = ""
         self._provider_source_state = ""
-        try:
-            from .mmx.llm_provider import (
-                API_BASE_PLACEHOLDER,
-                API_KEY_NOTICE,
-                MANAGED_BY,
-                MODEL_CONTEXT_TOKENS,
-                PROVIDER_SOURCE_ID,
-                PROVIDER_TYPE,
-            )
-        except ImportError:
-            # AstrBot 供应商 API 不可用的环境（离线测试桩）直接跳过
-            return
-
-        try:
-            config = self.context.get_config()
-            manager = self.context.provider_manager
-        except Exception as e:
-            logger.warning(f"[mmx] 读取 AstrBot 供应商配置失败，跳过提供商源注册: {e}")
-            return
+        config = self.context.get_config()
+        manager = self.context.provider_manager
 
         sources = config.setdefault("provider_sources", [])
         if manager.provider_sources_config is not sources:
@@ -871,9 +844,6 @@ class Main(star.Star):
                 }
             )
             dirty = True
-            logger.info(
-                "[mmx] 已写入提供商源 mmx_minimax_code（模型供应商页可见，可添加自定义模型）"
-            )
 
         providers = config.setdefault("provider", [])
         for model, context_tokens in MODEL_CONTEXT_TOKENS.items():
@@ -894,56 +864,50 @@ class Main(star.Star):
             dirty = True
 
         if dirty:
+            saved = await config.save_config_async()
+            if saved and existing is None:
+                logger.info("[mmx] 已保存 MiniMax Code 提供商源 %s", PROVIDER_SOURCE_ID)
+
+
+    async def _retire_native_providers(self, *, stale_only: bool) -> tuple[int, int]:
+        """按类的来源识别旧模块，只关闭仍占有该 ID 的原生实例。"""
+        manager = self.context.provider_manager
+        terminated = failed = 0
+        for inst in list(manager.provider_insts):
+            if not owns_provider_adapter_type(self):
+                break
+            cls = type(inst)
+            if (
+                cls.__module__ != MiniMaxCodeProvider.__module__
+                or cls.__qualname__ != MiniMaxCodeProvider.__qualname__
+                or (stale_only and cls is MiniMaxCodeProvider)
+                or getattr(inst, "_mmx_runtime_owner", None) is not None
+            ):
+                continue
+            pid = inst.provider_config["id"]
+            if manager.inst_map.get(pid) is not inst:
+                continue
+            # 宿主按 ID 在 await 后删除映射；这里先摘下旧对象，再等待它关闭。
+            self._detach_provider_instance(inst)
             try:
-                await config.save_config_async()
-            except Exception as e:
-                logger.warning(f"[mmx] 提供商源配置落盘失败（重启后仍会生效）: {e}")
-
-
-    async def _sweep_native_provider_instances(self) -> None:
-        """插件卸载/重载时终止并移除全部 MiniMax Code 类型实例。
-
-        运行时直注册实例由 _unregister_llm_provider 处理，其他类型实例不动；
-        每次成功读取 ProviderManager 都打热重载标记，供 initialize 恢复（含零实例）。
-        """
-        try:
-            from .mmx.llm_provider import PROVIDER_TYPE
-
-            manager = self.context.provider_manager
-            insts = list(manager.provider_insts)
-        except Exception as e:
-            logger.warning(f"[mmx] 读取供应商管理器失败，跳过旧 MiniMax Code 实例清理: {e}")
-            return
-        stale = [
-            inst
-            for inst in insts
-            if inst is not self._llm_provider
-            and isinstance(getattr(inst, "provider_config", None), dict)
-            and inst.provider_config.get("type") == PROVIDER_TYPE
-        ]
-        terminated = 0
-        failed = 0
-        for inst in stale:
-            pid = str(inst.provider_config.get("id") or "")
-            try:
-                await manager.terminate_provider(pid)
+                await inst.terminate()
                 terminated += 1
             except Exception as e:
+                if owns_provider_adapter_type(self) and pid not in manager.inst_map:
+                    manager.inst_map[pid] = inst
+                    manager.provider_insts.append(inst)
                 failed += 1
                 logger.warning(f"[mmx] 终止旧 MiniMax Code 实例 {pid} 失败: {e}")
-        # 热标记不依赖 stale：上次加载失败或实例已被移除时，重载后同样要按
-        # 配置补加载；真正冷启动由 initialize 时无任何实例的判据区分
-        setattr(manager, _PROVIDER_HOT_FLAG, True)
-        if stale:
-            if failed:
-                logger.info(
-                    f"[mmx] 已终止 {terminated} 个旧 MiniMax Code 供应商实例，"
-                    f"{failed} 个终止失败，重载后自动恢复"
-                )
-            else:
-                logger.info(
-                    f"[mmx] 已终止 {len(stale)} 个旧 MiniMax Code 供应商实例，重载后自动恢复"
-                )
+        return terminated, failed
+
+    async def _sweep_native_provider_instances(self) -> None:
+        terminated, failed = await self._retire_native_providers(stale_only=False)
+        if terminated or failed:
+            failures = f"{failed} 个终止失败，" if failed else ""
+            logger.info(
+                f"[mmx] 已终止 {terminated} 个旧 MiniMax Code 供应商实例，"
+                f"{failures}重载后自动恢复"
+            )
 
     async def _recover_provider_instances(self) -> None:
         """热环境（插件重载或登录同步）下恢复 MiniMax Code 原生供应商实例。
@@ -951,23 +915,16 @@ class Main(star.Star):
         终止旧模块残留实例，按启用的 minimax_code 来源下仍启用的模型条目补加载
         （来源禁用或配置格式异常时跳过）；健康实例跳过；冷启动交给 AstrBot 原生加载。
         """
-        try:
-            from .mmx.llm_provider import PROVIDER_TYPE, MiniMaxCodeProvider
-        except ImportError:
+        if not owns_provider_adapter_type(self):
             return
-        try:
-            manager = self.context.provider_manager
-            config = self.context.get_config()
-            hot = getattr(manager, _PROVIDER_HOT_FLAG, False) or bool(
-                manager.provider_insts or manager.inst_map
-            )
-        except Exception as e:
-            logger.warning(f"[mmx] 读取供应商配置失败，跳过 MiniMax Code 实例恢复: {e}")
-            return
+        manager = self.context.provider_manager
+        config = self.context.get_config()
+        hot = getattr(manager, _PROVIDER_HOT_FLAG, False) or bool(
+            manager.provider_insts or manager.inst_map
+        )
         if not hot:
             logger.debug("[mmx] 冷启动：MiniMax Code 实例交由 AstrBot 原生加载")
             return
-        retryable = False
         provider_sources = config.get("provider_sources")
         provider_entries = config.get("provider")
         if not isinstance(provider_sources, list) or not isinstance(
@@ -992,38 +949,20 @@ class Main(star.Star):
             and source_types.get(entry.get("provider_source_id")) == PROVIDER_TYPE
             and entry.get("provider_source_id") not in disabled_sources
         ]
-        stale = [
-            inst
-            for inst in list(manager.provider_insts)
-            if inst is not self._llm_provider
-            and isinstance(getattr(inst, "provider_config", None), dict)
-            and inst.provider_config.get("type") == PROVIDER_TYPE
-            and not isinstance(inst, MiniMaxCodeProvider)
-        ]
-        terminated = 0
-        terminated_failed = 0
-        for inst in stale:
-            pid = str(inst.provider_config.get("id") or "")
-            try:
-                await manager.terminate_provider(pid)
-                terminated += 1
-            except Exception as e:
-                terminated_failed += 1
-                retryable = True
-                logger.warning(f"[mmx] 终止旧 MiniMax Code 实例 {pid} 失败: {e}")
-        loaded = 0
-        load_failed = 0
+        terminated, terminated_failed = await self._retire_native_providers(stale_only=True)
+        loaded = load_failed = 0
         for entry in entries:
+            if not owns_provider_adapter_type(self):
+                return
             pid = str(entry.get("id") or "")
             if not entry.get("enable", True):
                 continue
-            if isinstance(manager.inst_map.get(pid), MiniMaxCodeProvider):
+            if pid in manager.inst_map:
                 continue
             try:
                 await manager.load_provider(dict(entry))
             except Exception as e:
                 load_failed += 1
-                retryable = True
                 logger.warning(
                     f"[mmx] 恢复 MiniMax Code 模型 {pid} 失败"
                     f"（下次同步或重载插件可重试）: {e}"
@@ -1031,7 +970,6 @@ class Main(star.Star):
                 continue
             if pid not in manager.inst_map:
                 load_failed += 1
-                retryable = True
                 logger.warning(f"[mmx] 模型 {pid} 加载后未进入实例表（可能被 AstrBot 跳过）")
                 continue
             loaded += 1
@@ -1041,15 +979,16 @@ class Main(star.Star):
                 f"[mmx] MiniMax Code 实例恢复结果：成功终止 {terminated} 个旧实例，"
                 f"成功加载 {loaded} 个模型，{pending} 项待重试失败"
             )
-        elif stale or loaded:
+        elif terminated or loaded:
             logger.info(
-                f"[mmx] MiniMax Code 实例恢复完成：终止 {len(stale)} 个旧实例，"
+                f"[mmx] MiniMax Code 实例恢复完成：终止 {terminated} 个旧实例，"
                 f"加载 {loaded} 个模型"
             )
         else:
             logger.debug("[mmx] MiniMax Code 实例均为最新，无需恢复")
         # 有待恢复失败项时保留热标记，下次同步或显式恢复可重试
-        setattr(manager, _PROVIDER_HOT_FLAG, retryable)
+        if owns_provider_adapter_type(self):
+            setattr(manager, _PROVIDER_HOT_FLAG, bool(pending))
 
     async def _auto_signin_loop(self) -> None:
         """自动签到：启动即巡检一次，此后每 30 分钟一次；上游按天幂等，本地仅省调用。"""

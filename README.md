@@ -230,7 +230,7 @@ H3 编辑按 `--reference-image` 的顺序读取 1–16 张图。请指定 H3 �
 ## 安全说明
 
 - 文件相关的指令和工具（上传、列表、删除）只有管理员能用。
-- 本插件只会读写两个地方：插件自己的数据目录（`data/plugin_data/astrbot_plugin_mmx_cli_tool/`）和 AstrBot 临时目录，不会读取服务器上的其他文件。
+- 插件数据仍保存在 `data/plugin_data/astrbot_plugin_mmx_cli_tool/`，生成的媒体默认放在 AstrBot 临时目录。目录不可用时会报错，不会改用系统临时目录。
 - AstrBot 临时目录是所有插件共用的，除了聊天图片，还可能有其他插件的临时文件。打开 `allow_astrbot_temp_dir` 更方便（生成的图片可以直接再拿来用），关闭则更安全，但生成结果就不能再当输入了。
 - 日志里的 API Key 会被隐藏，只显示前 4 位和后 4 位。
 - 更多技术细节（完整安全规则与内部机制）见 [docs/development.md](docs/development.md)。
@@ -315,7 +315,7 @@ status = await service.get_status()
 
 ## 开发验证
 
-离线业务测试：`python -m unittest discover -s tests`。在 AstrBot 4.30.4 开发环境中另运行 `python -m unittest discover -s tests -p native_discovery.py -v`，验证服务注册、消费者绑定和卸载失效。两项测试都不需要真实账号。
+运行 `python -B -m unittest discover -s tests` 可检查离线业务。CI 保留 Python 3.12、3.13 × httpx 0.27.2、0.28.1 的离线矩阵，另用 Python 3.12 和正式版 AstrBot 4.30.4 分三个独立进程检查原生服务、LLM 请求体和后台工具权限。各项检查都不需要账号，命令见[开发文档](docs/development.md#12-测试)。
 
 ## 更新日志
 

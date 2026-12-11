@@ -9,9 +9,9 @@ import uuid
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-import httpx
-
 from astrbot.api import logger
+from astrbot.core.utils.io import download_image_by_url
+from astrbot.core.utils.quoted_message_parser import extract_quoted_message_images
 
 from .utils import get_shared_temp_dir
 
@@ -185,19 +185,7 @@ async def _call_action(
 
 async def _download_remote_image_to_local(ref: str) -> str | None:
     try:
-        try:
-            from astrbot.core.utils.io import download_image_by_url
-
-            return await download_image_by_url(ref)
-        except Exception:
-            pass
-
-        async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
-            response = await client.get(ref)
-            response.raise_for_status()
-            content_type = response.headers.get("content-type", "image/jpeg")
-            mime = content_type.split(";")[0].strip()
-            return _write_temp_bytes(response.content, mime=mime)
+        return await download_image_by_url(ref)
     except Exception as exc:
         logger.debug("download remote image failed ref=%s err=%s", ref[:160], exc)
         return None
@@ -278,15 +266,12 @@ async def _resolve_onebot_image_ref(event: Any, refs: list[str]) -> str | None:
 
 async def _extract_quoted_message_image_refs(event: Any) -> list[str]:
     try:
-        from astrbot.core.utils.quoted_message_parser import (
-            extract_quoted_message_images,
-        )
-
         refs = await extract_quoted_message_images(event)
         return [
             str(ref).strip() for ref in refs if isinstance(ref, str) and ref.strip()
         ]
-    except Exception:
+    except Exception as exc:
+        logger.debug("提取引用消息图片失败: %s", exc)
         return []
 
 
