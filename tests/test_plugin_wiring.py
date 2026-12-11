@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from support import Event, File, Record, Reply, plugin_modules
+from support import Event, File, Record, Reply, WebApiContext, plugin_modules
 
 
 class PluginWiringTests(unittest.IsolatedAsyncioTestCase):
@@ -16,8 +16,8 @@ class PluginWiringTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.main, self.tools = self.enterContext(plugin_modules(self.root))
-        self.registered = []
-        self.context = SimpleNamespace(add_llm_tools=lambda *tools: self.registered.extend(tools))
+        self.context = WebApiContext()
+        self.registered = self.context.llm_tools
         self.plugin = self.main.Main(self.context, {
             "api_key": ["test-key"], "default_speech_voice": "configured-voice",
             "default_speech_model": "speech-2.8-hd",
@@ -62,7 +62,7 @@ class PluginWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("12小时额度", summary["current_window"])
 
     async def test_transcription_registration_and_command_aliases(self):
-        self.assertEqual(17, len(self.registered))
+        self.assertEqual(18, len(self.registered))
         for action in ("transcribe", "recognize"):
             results = [r async for r in self.plugin.mmx_speech(Event(f"/mmx speech {action} --file audio.mp3"))]
             self.assertEqual(["转写结果"], results)

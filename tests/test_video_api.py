@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import httpx
 
-from support import Event, WebApiContext, plugin_modules
+from support import Event, MediaCommandEvent, WebApiContext, plugin_modules
 
 CN = "https://api.minimax.cn"
 GLOBAL = "https://api.minimax.io"
@@ -38,7 +38,7 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.plugin = await self.start_plugin()
         self.api = self.plugin._video
-        self.sdk = self.plugin.get_service()
+        self.sdk = self.plugin._service
         self.tools = {tool.name: tool for tool in self.plugin.context.llm_tools}
 
     async def start_plugin(self, **defaults):
@@ -210,6 +210,10 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_invalid_options_do_not_submit_from_any_entry(self):
+        for value in ("false", "true", 0, 1, None):
+            result = await self.tools["mmx_generate_video"].call(None, prompt="scene", noWait=value)
+            self.assertIn("noWait 必须为布尔值", json.loads(result)["error"])
+        self.assert_urls()
         for value in (True, 5.0, "5", -1, 0):
             for entry in (self.api.generate, self.sdk.generate_video):
                 with self.subTest(value=value), self.assertRaisesRegex(ValueError, "duration"):
@@ -231,15 +235,19 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
         self.assert_urls()
 
     async def test_command_default_last_frame_polls_then_delivers_file(self):
-        event = Event(f"mmx video scene --last-frame {IMAGE} --duration 4 --resolution 480P --ratio 4:3")
+        event = MediaCommandEvent(f"mmx video scene --last-frame {IMAGE} --duration 4 --resolution 480P --ratio 4:3")
         replies = [r async for r in self.plugin.mmx_video(event)]
+        self.assertEqual(1, len(replies))
+        self.assertIn("后台", replies[0])
+        self.assert_urls()
+        await event.background_task
         self.assert_urls(("POST", CN + "/v2/video_generation"), ("GET", CN + V2_QUERY), ("GET", CDN))
         self.assertEqual({
             "model": H3 + "-Lite", "duration": 4, "resolution": "480P", "ratio": "adaptive",
             "content": [{"type": "text", "text": "scene"},
                         {"type": "image_url", "role": "last_frame", "image_url": {"url": IMAGE}}],
         }, json.loads(self.requests[0].content))
-        path = Path(replies[-1][0].file)
+        path = Path(event.sent[0][0].file)
         self.assertEqual(self.plugin._cache_dir, path.parent)
         self.assertEqual(b"video-fixture", path.read_bytes())
 
@@ -258,6 +266,38 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
         saved = json.loads(await self.tools["mmx_video_download"].call(None, videoUrl=query["video_url"]))
         self.assertEqual(b"video-fixture", Path(saved["file_path"]).read_bytes())
         self.assert_urls(("POST", CN + "/v2/video_generation"), ("GET", CN + V2_QUERY), ("GET", CDN))
+
+    async def test_wait_existing_video_uses_submission_model_without_resubmitting(self):
+        submit = self.tools["mmx_generate_video"]
+        wait = self.tools["mmx_video_task_wait"]
+        for options, model, version, query in (
+            ({"subjectImage": IMAGE}, "", "v1", V1_QUERY),
+            ({}, H3 + "-Lite", "v2", V2_QUERY),
+        ):
+            with self.subTest(model=model):
+                self.requests.clear()
+                submitted = json.loads(await submit.call(None, prompt="scene", noWait=True, **options))
+                self.assertEqual((TASK, model), (submitted["task_id"], submitted["model"]))
+                generation = ("POST", f"{CN}/{version}/video_generation")
+                self.assert_urls(generation)
+                result = json.loads(await wait.call(None, taskId=TASK, model=model, pollInterval=1))
+                self.assertEqual(TASK, result["task_id"])
+                self.assertEqual(b"video-fixture", Path(result["file_path"]).read_bytes())
+                retrieve = [("GET", CN + "/v1/files/retrieve?file_id=f1")] if version == "v1" else []
+                self.assert_urls(generation, ("GET", CN + query), *retrieve, ("GET", CDN))
+
+    async def test_wait_errors_do_not_generate_or_download(self):
+        wait = self.tools["mmx_video_task_wait"]
+        for args in ({}, {"taskId": " "}, {"taskId": TASK, "model": 1},
+                     {"taskId": TASK, "pollInterval": False}, {"taskId": TASK, "pollInterval": -1}):
+            with self.subTest(args=args):
+                self.assertFalse(json.loads(await wait.call(None, **args))["ok"])
+        self.assert_urls()
+        self.statuses = ["failed"]
+        result = json.loads(await wait.call(None, taskId=TASK))
+        self.assertFalse(result["ok"])
+        self.assertIn("failed", result["error"])
+        self.assert_urls(("GET", CN + V2_QUERY))
 
     async def test_explicit_international_model_overrides_defaults_at_all_entries(self):
         self.plugin._client.set_credentials("test-key", GLOBAL)

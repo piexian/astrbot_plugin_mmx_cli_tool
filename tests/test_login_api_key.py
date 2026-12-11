@@ -16,9 +16,9 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from support import Event, plugin_modules  # noqa: E402
+from support import Event, plugin_modules, provider_stubs  # noqa: E402
 from test_keypool import swap_transport  # noqa: E402
-from test_llm_provider import make_fake_context, provider_stubs  # noqa: E402
+from test_llm_provider import make_fake_context  # noqa: E402
 
 from astrbot_plugin_mmx_cli_tool.mmx.errors import (  # noqa: E402
     ErrorCategory,
@@ -123,7 +123,7 @@ class SyncLoginKeyTests(LoginKeyTestCase):
         self.assertEqual("", self.plugin._client.api_key)
         self.assertEqual(CN_URL, self.plugin._client.base_url)
         self.assertFalse(self.plugin._has_open_key())
-        status = self.plugin._service.get_status()
+        status = await self.plugin._service.get_status()
         self.assertEqual("unavailable", status["state"])
         self.assertEqual("missing_api_key", status["reason"])
 
@@ -138,7 +138,7 @@ class SyncLoginKeyTests(LoginKeyTestCase):
         self.assertEqual(GLOBAL_URL, self.plugin._client.base_url)
         self.assertEqual(KEY_1, self.plugin._api_key_store.load("epoch-1"))
         self.assertTrue(self.plugin._has_open_key())
-        status = self.plugin._service.get_status()
+        status = await self.plugin._service.get_status()
         self.assertEqual("ready", status["state"])
         self.assertIsNone(status["reason"])
 
@@ -184,7 +184,7 @@ class SyncLoginKeyTests(LoginKeyTestCase):
         await self.plugin.initialize()
         self.login(region="global")
         await self.plugin._sync_login_key()
-        self.assertEqual("ready", self.plugin._service.get_status()["state"])
+        self.assertEqual("ready", (await self.plugin._service.get_status())["state"])
 
         self.plugin._account.fetch_api_key.side_effect = MiniMaxError(
             ErrorCategory.GENERAL, "账户接口未返回开放平台 API Key"
@@ -193,7 +193,7 @@ class SyncLoginKeyTests(LoginKeyTestCase):
 
         self.assertEqual("", self.plugin._client.api_key)
         self.assertEqual(CN_URL, self.plugin._client.base_url)
-        status = self.plugin._service.get_status()
+        status = await self.plugin._service.get_status()
         self.assertEqual("unavailable", status["state"])
         self.assertEqual("missing_api_key", status["reason"])
 
@@ -213,7 +213,7 @@ class SyncLoginKeyTests(LoginKeyTestCase):
 
         await self.plugin.initialize()
 
-        self.assertEqual("ready", self.plugin._service.get_status()["state"])
+        self.assertEqual("ready", (await self.plugin._service.get_status())["state"])
         self.assertEqual(KEY_1, self.plugin._client.api_key)
 
     async def test_restart_reuses_stored_key_without_fetching(self):
@@ -226,7 +226,7 @@ class SyncLoginKeyTests(LoginKeyTestCase):
         restarted._account.fetch_api_key.assert_not_awaited()
         self.assertEqual(KEY_1, restarted._client.api_key)
         self.assertEqual(GLOBAL_URL, restarted._client.base_url)
-        self.assertEqual("ready", restarted._service.get_status()["state"])
+        self.assertEqual("ready", (await restarted._service.get_status())["state"])
 
     async def test_login_key_serves_open_platform_requests(self):
         """走真实 fetch_api_key：Key 与区域域名都来自账户接口和登录区域。"""
@@ -271,7 +271,7 @@ class LoginKeyCommandTests(LoginKeyTestCase):
         self.assertEqual("", self.plugin._api_key_store.load("epoch-1"))
         self.assertEqual("", self.plugin._client.api_key)
         self.assertEqual(CN_URL, self.plugin._client.base_url)
-        self.assertEqual("unavailable", self.plugin._service.get_status()["state"])
+        self.assertEqual("unavailable", (await self.plugin._service.get_status())["state"])
 
     async def test_web_logout_clears_stored_key_and_client_key(self):
         await self.plugin.initialize()
@@ -284,7 +284,7 @@ class LoginKeyCommandTests(LoginKeyTestCase):
         self.assertEqual({"ok": True}, result)
         self.assertEqual("", self.plugin._api_key_store.load("epoch-1"))
         self.assertEqual("", self.plugin._client.api_key)
-        self.assertEqual("unavailable", self.plugin._service.get_status()["state"])
+        self.assertEqual("unavailable", (await self.plugin._service.get_status())["state"])
 
     async def run_login_flow(self, plugin) -> str:
         token = OAuthToken(
@@ -330,6 +330,29 @@ class LoginKeyCommandTests(LoginKeyTestCase):
         self.assertIn("未能自动获取 API Key", reply)
         self.assertIn("填写 api_key", reply)
 
+    async def test_web_logout_while_chat_login_fetches_key(self):
+        await self.plugin.initialize()
+        fetching, release = asyncio.Event(), asyncio.Event()
+
+        async def late_key():
+            fetching.set()
+            await release.wait()
+            return KEY_1
+
+        self.plugin._account.fetch_api_key.side_effect = late_key
+        self.plugin._oauth.revoke = AsyncMock()
+        login = asyncio.create_task(self.run_login_flow(self.plugin))
+        try:
+            await asyncio.wait_for(fetching.wait(), 3)
+            await self.plugin._web_api._oauth_logout_payload()
+        finally:
+            release.set()
+        self.assertIn("取消", await login)
+        self.assertIsNone(self.plugin._token_store.load())
+        self.assertEqual("", self.plugin._api_key_store.load("epoch-1"))
+        self.assertEqual("", self.plugin._client.api_key)
+        self.plugin._sync_provider_source.assert_not_awaited()
+
     async def test_login_always_refetches_even_with_stored_key(self):
         self.login(epoch="epoch-1", region="global")
         self.plugin._api_key_store.save("epoch-1", KEY_2)
@@ -360,7 +383,7 @@ class StaticKeyTests(LoginKeyTestCase):
             [state.key for state in self.plugin._key_pool._states],
         )
         self.assertEqual(CN_URL, self.plugin._client.base_url)
-        self.assertEqual("ready", self.plugin._service.get_status()["state"])
+        self.assertEqual("ready", (await self.plugin._service.get_status())["state"])
         self.assertTrue(self.plugin._has_open_key())
         self.assertIsNotNone(self.plugin._key_quota_task)  # 运行时建池后补起刷新循环
 
@@ -385,7 +408,7 @@ class StaticKeyTests(LoginKeyTestCase):
         [r async for r in self.plugin.mmx_logout(Event())]
 
         self.assertEqual("sk-static-fake", self.plugin._client.api_key)
-        self.assertEqual("ready", self.plugin._service.get_status()["state"])
+        self.assertEqual("ready", (await self.plugin._service.get_status())["state"])
 
 
 class KeyPoolTests(LoginKeyTestCase):

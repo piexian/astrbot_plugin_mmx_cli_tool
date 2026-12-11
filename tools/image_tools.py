@@ -5,26 +5,28 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from astrbot.api import FunctionTool, logger
-from astrbot.core.agent.run_context import ContextWrapper
+from astrbot.api import logger
 from astrbot.core.agent.tool import ToolExecResult
-from astrbot.core.astr_agent_context import AstrAgentContext
 
 from ..mmx.apis.image import ImageAPI
+from .background import BackgroundMediaTool, MediaOperation
 from .result import tool_result
 from .schema import array_param, boolean_param, integer_param, object_parameters, string_param
 
 
 @dataclass
-class GenerateImageTool(FunctionTool):
+class GenerateImageTool(BackgroundMediaTool):
     """LLM 工具：调用 MiniMax 图片生成 API。"""
 
     def __init__(
         self,
         api: ImageAPI,
         cache_dir: str = ".",
+        *,
+        operation: MediaOperation,
     ):
         super().__init__(
+            operation=operation,
             name="mmx_generate_image",
             description=(
                 "Generate images from text, or edit ordered reference images with an open-platform H3 model. "
@@ -81,9 +83,7 @@ class GenerateImageTool(FunctionTool):
         self._api = api
         self._cache_dir = cache_dir
 
-    async def call(
-        self, context: ContextWrapper[AstrAgentContext], **kwargs
-    ) -> ToolExecResult:
+    async def _run(self, **kwargs) -> ToolExecResult:
         prompt = kwargs.get("prompt", "")
         if not prompt:
             return tool_result(

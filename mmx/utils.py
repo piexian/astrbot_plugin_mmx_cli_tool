@@ -8,7 +8,6 @@ import mimetypes
 import os
 import re
 import shlex
-import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -16,17 +15,10 @@ from urllib.request import url2pathname
 
 
 def get_shared_temp_dir() -> str:
-    """返回 AstrBot 临时目录（不可用时回退到系统临时目录下的插件专属子目录）。
+    """返回 AstrBot 临时目录，供媒体中转和路径校验使用。"""
+    from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 
-    AstrBot 会把聊天中下载的图片保存到该目录，LLM 工具收到的本地图片路径
-    通常位于此处，因此路径安全校验需要把它列为额外允许的根目录。
-    """
-    try:
-        from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
-
-        temp_dir = get_astrbot_temp_path()
-    except Exception:
-        temp_dir = os.path.join(tempfile.gettempdir(), "astrbot_plugin_mmx_cli_tool")
+    temp_dir = get_astrbot_temp_path()
     os.makedirs(temp_dir, exist_ok=True)
     return temp_dir
 

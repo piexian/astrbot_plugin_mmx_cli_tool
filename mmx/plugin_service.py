@@ -1,4 +1,4 @@
-"""Public SDK v1 facade. No client/config/property passthrough."""
+"""AstrBot 原生 MiniMax 服务及其业务生命周期。"""
 
 from __future__ import annotations
 
@@ -7,10 +7,14 @@ import copy
 import inspect
 import math
 import uuid
+from contextlib import asynccontextmanager, contextmanager
 from functools import wraps
 from pathlib import Path
 
+from ..service_protocol import MiniMaxProtocol
 from .apis.transcription import TranscriptionOptions
+from .errors import ErrorCategory, MiniMaxError
+from .matrix import LOGIN_HINT
 from .utils import (
     is_url,
     resolve_data_path,
@@ -74,24 +78,20 @@ def _optional_texts(options, names):
             raise ValueError(f"{name} 必须为字符串")
 
 
-def _options(method, options: dict, **fixed):
-    """Reject unknown/duplicate kwargs before any paid request or background admission."""
-    inspect.signature(method).bind(**fixed, **options)
+def _business(*, open_key: bool):
+    def decorate(method):
+        signature = inspect.signature(getattr(MiniMaxProtocol, method.__name__))
 
+        @wraps(method)
+        async def call(self, *args, **kwargs):
+            with self._operation():
+                self._check(open_key=open_key)
+                signature.bind(self, *args, **kwargs)
+                return copy.deepcopy(await method(self, *args, **kwargs))
 
-def _business(method):
-    @wraps(method)
-    async def call(self, *args, **kwargs):
-        self._check()
-        operation = (asyncio.current_task(), asyncio.Event())
-        self._active.add(operation)
-        try:
-            return copy.deepcopy(await method(self, *args, **kwargs))
-        finally:
-            self._active.discard(operation)
-            operation[1].set()
+        return call
 
-    return call
+    return decorate
 
 
 class MiniMaxService:
@@ -102,10 +102,10 @@ class MiniMaxService:
         self._state = "initializing"
         self._reason = None
         self._changed = asyncio.Event()
-        self._closing = asyncio.Event()
-        self._active: set[tuple[asyncio.Task, asyncio.Event]] = set()
+        self._active: dict[asyncio.Event, asyncio.Task | None] = {}
 
-    def get_status(self) -> dict:
+    async def get_status(self) -> dict:
+        self._check_closed()
         return {
             "api_version": 1,
             "instance_id": self._instance_id,
@@ -114,7 +114,8 @@ class MiniMaxService:
             "reason": self._reason,
         }
 
-    def capabilities(self) -> dict:
+    async def capabilities(self) -> dict:
+        self._check_closed()
         return {"api_version": 1, "features": list(FEATURES)}
 
     def _initialize(self):
@@ -137,56 +138,67 @@ class MiniMaxService:
         if self._state in ("closing", "closed"):
             raise ServiceError("service_closed")
 
-    def _check(self):
+    def _check(self, *, open_key=True):
         self._check_closed()
-        if self._state != "ready":
+        if self._state == "initializing" or (open_key and not self._configured):
             raise ServiceError("not_ready")
 
-    async def wait_ready(self, timeout=None) -> dict:
+    @contextmanager
+    def _operation(self, *, cancel_on_close=True):
         self._check_closed()
-        _timeout(timeout)
-
-        async def wait():
-            while True:
-                self._check_closed()
-                if self._state == "ready":
-                    return self.get_status()
-                self._changed.clear()
-                await self._changed.wait()
-
+        done = asyncio.Event()
+        self._active[done] = asyncio.current_task() if cancel_on_close else None
         try:
-            if self._state == "ready":
-                return self.get_status()
-            return await asyncio.wait_for(wait(), timeout=timeout)
-        except TimeoutError:
-            self._check_closed()
-            raise
+            yield
+        finally:
+            del self._active[done]
+            done.set()
+
+    @contextmanager
+    def _media_operation(self):
+        """让宿主按取消处理卸载中的媒体调用，不发送完成唤醒。"""
+        try:
+            with self._operation():
+                yield
+                self._check_closed()
+        except ServiceError as exc:
+            if exc.code != "service_closed":
+                raise
+            raise asyncio.CancelledError("插件已卸载") from exc
+
+    async def wait_ready(self, timeout=None) -> dict:
+        with self._operation(cancel_on_close=False):
+            _timeout(timeout)
+            try:
+                async with asyncio.timeout(timeout):
+                    while self._state != "ready":
+                        self._check_closed()
+                        self._changed.clear()
+                        await self._changed.wait()
+                    return await self.get_status()
+            except TimeoutError:
+                self._check_closed()
+                raise
 
     def _begin_close(self):
         if self._state == "closed":
             return
         self._state, self._reason = "closing", "service_closed"
-        self._closing.set()
         self._changed.set()
 
     async def _drain(self):
-        current = asyncio.current_task()
-        operations = [
-            (task, done) for task, done in self._active if task is not current
-        ]
-        for task, _ in operations:
-            task.cancel()
-        # Consumers may continue after cancellation; wait only for their SDK calls.
-        await asyncio.gather(
-            *(done.wait() for _, done in operations), return_exceptions=True
-        )
+        operations = list(self._active.items())
+        for _, task in operations:
+            if task is not None:
+                task.cancel()
+        # 只等待服务调用退出，不等待调用者捕获取消后的其他工作。
+        await asyncio.gather(*(done.wait() for done, _ in operations))
 
     def _finish_close(self):
         self._state, self._reason = "closed", "service_closed"
-        self._closing.set()
         self._changed.set()
 
-    @_business
+    @_business(open_key=False)
     async def generate_image(
         self, prompt, *, subject_ref=None, reference_images=..., **options
     ) -> dict:
@@ -194,9 +206,56 @@ class MiniMaxService:
             prompt,
             subject_ref=subject_ref,
             reference_images=reference_images,
-            _before_submit=self._check,
+            _before_submit=lambda route: self._check(open_key=route != "matrix"),
             **options,
         )
+
+    @asynccontextmanager
+    async def _matrix_operation(self):
+        async with self._plugin._matrix_login() as available:
+            self._check_closed()
+            if not available:
+                raise MiniMaxError(ErrorCategory.AUTH, LOGIN_HINT)
+            yield self._plugin._matrix
+
+    @_business(open_key=False)
+    async def search_images(
+        self, query: str, *, prompt: str | None = None, providers: list[str] | None = None
+    ) -> list[dict]:
+        _text(query, "query")
+        _optional_texts({"prompt": prompt}, ("prompt",))
+        if providers is not None:
+            if not isinstance(providers, list):
+                raise ValueError("providers 必须为字符串列表")
+            for provider in providers:
+                _text(provider, "provider")
+        async with self._matrix_operation() as matrix:
+            return await matrix.images_search_and_download(query, prompt, providers)
+
+    @_business(open_key=False)
+    async def reverse_search_image(self, image: str) -> list[dict]:
+        _text(image, "image")
+        async with self._matrix_operation() as matrix:
+            image_url = await self._plugin._reverse_image_tool.resolve_image_url(image)
+            self._check_closed()
+            return await matrix.image_reverse_search(image_url)
+
+    @_business(open_key=False)
+    async def generate_music(
+        self, prompt: str, *, lyrics: str | None = None, audio_format: str = "mp3"
+    ) -> dict:
+        _text(prompt, "prompt")
+        _optional_texts({"lyrics": lyrics}, ("lyrics",))
+        if audio_format not in ("mp3", "wav"):
+            raise ValueError("audio_format 只支持 mp3 或 wav")
+        async with self._matrix_operation() as matrix:
+            return await matrix.batch_text_to_music(prompt, lyrics, audio_format)
+
+    @_business(open_key=False)
+    async def generate_sound_effect(self, prompt: str) -> dict:
+        _text(prompt, "prompt")
+        async with self._matrix_operation() as matrix:
+            return await matrix.batch_text_to_audio(prompt)
 
     async def _image_refs(self, refs):
         if not isinstance(refs, list):
@@ -230,7 +289,7 @@ class MiniMaxService:
             value, data_dir=str(p._plugin_data_dir), extra_allowed_dirs=p._extra_dirs
         )
 
-    @_business
+    @_business(open_key=True)
     async def generate_video(self, prompt, *, subject_image=None, **options) -> dict:
         p = self._plugin
         _text(prompt, "prompt")
@@ -238,7 +297,6 @@ class MiniMaxService:
         first, last = options.get("first_frame_image"), options.get("last_frame_image")
         if subject_image and refs:
             raise ValueError("subject_image 与 subject_reference 不能同时使用")
-        _options(p._video.generate, options, prompt=prompt, subject_reference=None)
         _optional_texts(options, ("model", "ratio", "resolution", "callback_url"))
         validate_reference_media(
             options.get("reference_images"),
@@ -273,14 +331,14 @@ class MiniMaxService:
         self._check()
         return await p._video.generate(prompt, subject_reference=refs, **options)
 
-    @_business
+    @_business(open_key=True)
     async def get_video_task(self, task_id, model=None) -> dict:
         _text(task_id, "task_id")
         _optional_texts({"model": model}, ("model",))
         p = self._plugin
         return await p._video.get_task(task_id, model=model)
 
-    @_business
+    @_business(open_key=True)
     async def wait_video_task(
         self, task_id, *, poll_interval=None, timeout=None, model=None
     ) -> dict:
@@ -304,7 +362,7 @@ class MiniMaxService:
             model=model,
         )
 
-    @_business
+    @_business(open_key=True)
     async def download_video(self, file_id, *, out=None, video_url=None) -> dict:
         p = self._plugin
         if not video_url:
@@ -324,7 +382,7 @@ class MiniMaxService:
         saved = await p._video.download(file_id, str(path), video_url=video_url)
         return {"ok": True, "file_path": saved}
 
-    @_business
+    @_business(open_key=True)
     async def synthesize_speech(self, text, **options) -> dict:
         _text(text, "text", max_length=10000)
         p = self._plugin
@@ -334,7 +392,6 @@ class MiniMaxService:
             or p._default_speech_voice
             or "English_expressive_narrator"
         )
-        _options(p._speech.synthesize, options, text=text)
         _optional_texts(options, ("model", "voice", "emotion", "language"))
         if options.get("audio_format", "mp3") not in (
             "mp3",
@@ -364,11 +421,11 @@ class MiniMaxService:
                 raise ValueError(f"{name} 必须为有限数值")
         return await p._speech.synthesize(text, **options)
 
-    @_business
+    @_business(open_key=True)
     async def list_voices(self) -> dict:
         return await self._plugin._speech.list_voices()
 
-    @_business
+    @_business(open_key=True)
     async def transcribe(
         self,
         file,
@@ -390,12 +447,12 @@ class MiniMaxService:
         )
         return await p._transcription.run(file, options, out=out)
 
-    @_business
+    @_business(open_key=True)
     async def search(self, query) -> dict:
         _text(query, "query")
         return await self._plugin._search.query(query)
 
-    @_business
+    @_business(open_key=True)
     async def describe_image(
         self, image=None, prompt="Describe the image.", file_id=None
     ) -> dict:
@@ -415,7 +472,7 @@ class MiniMaxService:
             extra_allowed_dirs=p._extra_dirs,
         )
 
-    @_business
+    @_business(open_key=True)
     async def get_quota(self) -> dict:
         p = self._plugin
         # Same configured keys as the Tool/command; never reveal keys in the result.
@@ -434,7 +491,7 @@ class MiniMaxService:
                     request.cancel()
             await asyncio.gather(*requests, return_exceptions=True)
 
-    @_business
+    @_business(open_key=True)
     async def upload_file(self, file_path, purpose="retrieval") -> dict:
         p = self._plugin
         _text(file_path, "file_path")
@@ -446,11 +503,11 @@ class MiniMaxService:
         )
         return await p._files.upload(str(path), purpose=purpose)
 
-    @_business
+    @_business(open_key=True)
     async def list_files(self) -> dict:
         return await self._plugin._files.list()
 
-    @_business
+    @_business(open_key=True)
     async def delete_file(self, file_id) -> dict:
         if isinstance(file_id, bool) or not isinstance(file_id, (str, int)):
             raise ValueError("file_id 必须为数字")

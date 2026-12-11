@@ -380,13 +380,10 @@ class RuntimeLogHub:
         """将插件日志捕获器挂载到 `astrbot.api.logger`。"""
         if self._attached:
             return
-        add_handler = getattr(logger, "addHandler", None)
-        if not callable(add_handler):
-            return
         self._handler = PluginRecordCapture(
             plugin_root=self._root, on_record=self._handle_plugin_record
         )
-        add_handler(self._handler)
+        logger.addHandler(self._handler)
         self._attached = True
         self._sync_level_boost()
 
@@ -394,12 +391,7 @@ class RuntimeLogHub:
         """卸载捕获器并恢复宿主 logger 原始等级。"""
         self._restore_level_boost()
         if self._attached and self._handler is not None:
-            remove_handler = getattr(logger, "removeHandler", None)
-            if callable(remove_handler):
-                try:
-                    remove_handler(self._handler)
-                except Exception:  # noqa: BLE001
-                    pass
+            logger.removeHandler(self._handler)
         self._handler = None
         self._attached = False
 
@@ -414,40 +406,27 @@ class RuntimeLogHub:
         if self._saved_effective is not None and target >= self._saved_effective:
             self._restore_level_boost()
             return
-        get_effective = getattr(logger, "getEffectiveLevel", None)
-        set_level = getattr(logger, "setLevel", None)
-        if not callable(get_effective) or not callable(set_level):
-            return
-        current_effective = int(get_effective())
+        current_effective = logger.getEffectiveLevel()
         if self._saved_level is None:
             if current_effective <= target:
                 return
-            self._saved_level = int(getattr(logger, "level", logging.NOTSET))
+            self._saved_level = logger.level
             self._saved_effective = current_effective
-            handlers = list(getattr(logger, "handlers", []) or [])
-            for item in handlers:
+            for item in logger.handlers:
                 if item is self._handler:
                     continue
-                item_level = int(getattr(item, "level", logging.NOTSET))
+                item_level = item.level
                 if item_level < current_effective:
                     self._saved_handler_levels[item] = item_level
                     item.setLevel(current_effective)
-        set_level(target)
+        logger.setLevel(target)
 
     def _restore_level_boost(self) -> None:
         if self._saved_level is None:
             return
-        set_level = getattr(logger, "setLevel", None)
-        if callable(set_level):
-            try:
-                set_level(self._saved_level)
-            except Exception:  # noqa: BLE001
-                pass
-        for item, original in list(self._saved_handler_levels.items()):
-            try:
-                item.setLevel(original)
-            except Exception:  # noqa: BLE001
-                pass
+        logger.setLevel(self._saved_level)
+        for item, original in self._saved_handler_levels.items():
+            item.setLevel(original)
         self._saved_handler_levels.clear()
         self._saved_level = None
         self._saved_effective = None

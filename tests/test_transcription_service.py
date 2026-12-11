@@ -18,6 +18,7 @@ from astrbot_plugin_mmx_cli_tool.mmx.direct_command_args import (  # noqa: E402
     DirectCommandError, parse_transcription_command,
 )
 from astrbot_plugin_mmx_cli_tool.mmx.transcription import TranscriptionService  # noqa: E402
+from support import File, Record, Reply
 from test_transcription_api import Chunks  # noqa: E402
 
 
@@ -197,44 +198,34 @@ class TranscriptionParserTests(unittest.TestCase):
                 parse_transcription_command(text)
 
 
-class AttachmentCompatibilityTests(unittest.IsolatedAsyncioTestCase):
+class AudioAttachmentTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.audio = Path(temp.name) / "audio.mp3"
         self.audio.write_bytes(b"audio")
 
-    class LegacyFile:
-        def __init__(self, value):
-            self._value = value
-            self.calls = 0
-
-        async def get_file(self):
-            self.calls += 1
-            return self._value
-
     async def resolve(self, component, *, prefer_url=True):
         return await extract_first_audio_input(
-            [component], record_type=self.LegacyFile, file_type=self.LegacyFile,
-            reply_type=type(None), prefer_url=prefer_url,
+            [component], record_type=Record, file_type=File, reply_type=Reply,
+            prefer_url=prefer_url,
         )
 
-    async def test_unsupported_legacy_getter_fails_without_unbounded_download(self):
-        component = self.LegacyFile(str(self.audio))
-        with self.assertRaisesRegex(ValueError, "无法安全解析") as caught:
-            await self.resolve(component)
-        self.assertIn("--file", str(caught.exception))
-        self.assertEqual(0, component.calls)
+    async def test_public_fields_do_not_start_an_attachment_download(self):
+        url = "https://cdn.example.test/audio.mp3"
+        for component, expected in (
+            (File(name="audio.mp3", file=str(self.audio)), str(self.audio)),
+            (File(name="audio.mp3", url=url), url),
+        ):
+            with self.subTest(component=component), patch.object(component, "get_file") as getter:
+                self.assertEqual((expected, True), await self.resolve(component))
+                getter.assert_not_awaited()
+        self.assertEqual((url, True), await self.resolve(Record(file=url)))
 
-    async def test_public_legacy_fields_do_not_require_getter(self):
-        for name, value in (("file_", str(self.audio)), ("url", "https://cdn.example.test/audio.mp3")):
-            with self.subTest(field=name):
-                component = self.LegacyFile(str(self.audio))
-                setattr(component, name, value)
-                self.assertEqual((value, True), await self.resolve(component))
-                self.assertEqual(0, component.calls)
-
-    async def test_non_asr_legacy_fallback_unchanged(self):
-        component = self.LegacyFile(str(self.audio))
-        self.assertEqual((str(self.audio), True), await self.resolve(component, prefer_url=False))
-        self.assertEqual(1, component.calls)
+    async def test_getter_is_only_called_with_url_return_enabled(self):
+        for prefer_url in (True, False):
+            component = File(name="audio.mp3")
+            component.get_file = AsyncMock(side_effect=TypeError("attachment unavailable"))
+            with self.subTest(prefer_url=prefer_url):
+                self.assertEqual((None, True), await self.resolve(component, prefer_url=prefer_url))
+                component.get_file.assert_awaited_once_with(allow_return_url=True)

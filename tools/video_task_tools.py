@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -15,8 +16,10 @@ from astrbot.core.astr_agent_context import AstrAgentContext
 
 from ..mmx.apis.video import VideoAPI
 from ..mmx.utils import is_url, resolve_data_path
+from .background import BackgroundMediaTool, MediaOperation
 from .result import tool_result
-from .schema import object_parameters, string_param
+from .schema import integer_param, object_parameters, string_param
+from .video_tools import wait_video_result
 
 
 @dataclass
@@ -91,6 +94,52 @@ class QueryVideoTaskTool(FunctionTool):
             resp["ok"] = False
             resp["error"] = f"视频生成失败（{status}）"
         return tool_result(json.dumps(resp, ensure_ascii=False))
+
+
+@dataclass
+class WaitVideoTaskTool(BackgroundMediaTool):
+    """LLM 工具：等待并下载已提交的 MiniMax 视频。"""
+
+    def __init__(
+        self, api: VideoAPI, poll_interval: int, timeout: int, cache_dir: str,
+        *, operation: MediaOperation,
+    ):
+        super().__init__(
+            operation=operation,
+            name="mmx_video_task_wait",
+            description=(
+                "Wait for an existing MiniMax video task and download the result. "
+                "Never submits a new generation. Send the local file_path when available."
+            ),
+            parameters=object_parameters({
+                "taskId": string_param("MiniMax task_id from mmx_generate_video, not the AstrBot background task ID."),
+                "model": string_param("Use the model returned at submission, including an empty string for V1. Omit to use default_video_model."),
+                "pollInterval": integer_param("Positive polling interval in seconds. Defaults to the plugin setting."),
+            }, required=["taskId"]),
+        )
+        self._api = api
+        self._poll_interval = poll_interval
+        self._timeout = timeout
+        self._cache_dir = cache_dir
+
+    async def _run(self, **kwargs) -> ToolExecResult:
+        task_id = kwargs.get("taskId")
+        model = kwargs.get("model")
+        interval = kwargs.get("pollInterval", self._poll_interval)
+        try:
+            if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", task_id):
+                raise ValueError("taskId 必须是 mmx_generate_video 返回的 MiniMax 任务 ID")
+            if model is not None and not isinstance(model, str):
+                raise ValueError("model 必须为字符串")
+            if type(interval) is not int or interval <= 0:
+                raise ValueError("pollInterval 必须为正整数秒")
+            return await wait_video_result(
+                self._api, task_id, model=model, poll_interval=interval,
+                timeout=self._timeout, cache_dir=self._cache_dir,
+            )
+        except Exception as exc:
+            return tool_result(json.dumps({"ok": False, "task_id": task_id, "error": str(exc)}, ensure_ascii=False))
+
 
 @dataclass
 class DownloadVideoTool(FunctionTool):

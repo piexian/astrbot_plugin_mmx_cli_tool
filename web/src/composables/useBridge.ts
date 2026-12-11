@@ -54,7 +54,6 @@ function handleSdkFailure(err: unknown, hasFallback: boolean): void {
 declare global {
   interface Window {
     AstrBotPluginView?: AstrBotPluginViewSDK;
-    AstrBotPluginPage?: AstrBotPluginViewSDK;
   }
 }
 
@@ -155,7 +154,7 @@ export function toggleThemeMode(): void {
 }
 
 function getSDK(): AstrBotPluginViewSDK | undefined {
-  return window.AstrBotPluginView || window.AstrBotPluginPage;
+  return window.AstrBotPluginView;
 }
 
 export function initBridge(attempt = 0): void {

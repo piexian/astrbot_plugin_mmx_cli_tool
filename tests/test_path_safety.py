@@ -5,6 +5,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from support import plugin_modules
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -78,8 +81,13 @@ class PathSafetyTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_shared_temp_dir_exists(self) -> None:
-        temp_dir = get_shared_temp_dir()
-        self.assertTrue(Path(temp_dir).is_dir())
+        with plugin_modules(self.root):
+            temp_dir = Path(get_shared_temp_dir())
+            self.assertEqual(temp_dir, self.root / "temp")
+            self.assertTrue(temp_dir.is_dir())
+            with patch("astrbot.core.utils.astrbot_path.get_astrbot_temp_path", side_effect=OSError("bad root")):
+                with self.assertRaisesRegex(OSError, "bad root"):
+                    get_shared_temp_dir()
 
     def test_local_input_allows_extra_allowed_dir(self) -> None:
         extra = self.root / "astrbot_temp"

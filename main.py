@@ -12,19 +12,39 @@ import json
 import re
 import time as _time
 import uuid
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from functools import partial
 from pathlib import Path
 
 import httpx
 
-from astrbot.api import AstrBotConfig, logger, star
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api import AstrBotConfig, FunctionTool, logger, star
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.core.message import components as Comp
 from astrbot.core.message.components import Record, Video
-from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+from astrbot.core.resource_settings import tool_ref
+from astrbot.core.utils.active_event_registry import active_event_registry
 
 from astrbot.api.util import SessionController, session_waiter
 from .mmx import MiniMaxClient
-from .mmx.plugin_service import MiniMaxService, ServiceError
+from .mmx.llm_provider import (
+    API_BASE_PLACEHOLDER,
+    API_KEY_NOTICE,
+    MANAGED_BY,
+    MODEL_CONTEXT_TOKENS,
+    PROVIDER_ID,
+    PROVIDER_SOURCE_ID,
+    PROVIDER_TYPE,
+    MiniMaxCodeProvider,
+    clear_token_source,
+    owns_provider_adapter_type,
+    register_provider_adapter_type,
+    set_token_source,
+    unregister_provider_adapter_type,
+)
+from .mmx.plugin_service import MiniMaxService
+from .service_protocol import MiniMaxProtocol
 from .mmx.apis.image import ImageAPI
 from .mmx.apis.video import VideoAPI
 from .mmx.apis.search import SearchAPI
@@ -35,14 +55,16 @@ from .mmx.apis.transcription import SpeechToTextAPI, TranscriptionOptions
 from .mmx.transcription import TranscriptionService
 from .tools.transcription_tools import transcribe_event
 from .mmx.files import FileAPI
-from .mmx.matrix import MatrixAPI
+from .mmx.matrix import LOGIN_HINT, MatrixAPI
 from .mmx.account import MiniMaxCodeAccount
 from .mmx.media_transfer import MatrixMediaClient, MediaTransferError
-from .mmx.oauth import ApiKeyStore, OAuthClient, OAuthError, TokenStore
+from .mmx.oauth import ApiKeyStore, OAuthClient, OAuthError, OAuthToken, TokenStore
 from .mmx.web_api import EFFORT_LEVELS, MCodeWebAPI
 from .mmx.vision_input import extract_image_input, extract_image_inputs
 from .mmx.direct_command_args import (
     DirectCommandError,
+    MusicCommandArgs,
+    VideoCommandArgs,
     parse_file_command,
     parse_image_command,
     parse_image_search_command,
@@ -54,6 +76,7 @@ from .mmx.direct_command_args import (
 from .mmx.endpoints import REGIONS
 from .mmx.errors import ErrorCategory, MiniMaxError, friendly_message
 from .mmx.keypool import KeyPool, unique_keys
+from .mmx.lifecycle import cancel_tasks
 from .mmx.quota_usage import (
     format_quota_reset_time,
     format_quota_usage,
@@ -71,6 +94,7 @@ from .tools import (
     GenerateImageTool,
     GenerateVideoTool,
     QueryVideoTaskTool,
+    WaitVideoTaskTool,
     DownloadVideoTool,
     WebSearchTool,
     DescribeImageTool,
@@ -88,6 +112,7 @@ from .tools import (
 )
 from .tools.image_reverse_tools import format_reverse_results
 from .tools.image_search_tools import search_and_download
+from .tools.video_tools import wait_and_download_video
 
 
 #: 刷新令牌被服务端明确拒绝的错误码（仅这些才清除本地登录态）
@@ -201,6 +226,14 @@ def mmx_group() -> None:
     """MiniMax 多模态工具指令组"""
 
 
+class _WebChatMusicRecord(Record):
+    file: str
+
+    async def convert_to_file_path(self) -> str:
+        """让 WebChat 历史直接保存已下载的 MP3 或 WAV，无需转码。"""
+        return self.file
+
+
 class Main(star.Star):
     """MiniMax multi-modal plugin — image, video, speech, search, vision, quota."""
 
@@ -224,12 +257,7 @@ class Main(star.Star):
         self._default_speech_model = str(config.get("default_speech_model", "")).strip()
         self._default_speech_voice = str(config.get("default_speech_voice", "")).strip()
 
-        # 插件数据目录
-        _plugin_name = getattr(self, "name", None) or "astrbot_plugin_mmx_cli_tool"
-        self._plugin_data_dir = (
-            Path(get_astrbot_data_path()) / "plugin_data" / _plugin_name
-        )
-        self._plugin_data_dir.mkdir(parents=True, exist_ok=True)
+        self._plugin_data_dir = star.StarTools.get_data_dir("astrbot_plugin_mmx_cli_tool")
 
         # 缓存目录：生成的媒体文件只作中转，统一放 AstrBot 临时目录，无需自行清理
         self._cache_dir = Path(get_shared_temp_dir())
@@ -285,6 +313,7 @@ class Main(star.Star):
         )
         self._matrix_media = MatrixMediaClient(self._matrix)
         self._login_sessions: set[str] = set()
+        self._login_generation = 0
         self._refresh_lock = asyncio.Lock()
 
         # MiniMax Code 账户（签到/积分/余量）与 LLM Provider
@@ -316,7 +345,7 @@ class Main(star.Star):
         self._image = ImageAPI(
             self._client,
             self._matrix,
-            self._oauth_available,
+            self._matrix_login,
             self._default_image_model,
             data_dir=str(self._plugin_data_dir),
             extra_allowed_dirs=self._extra_dirs,
@@ -353,10 +382,12 @@ class Main(star.Star):
         self._web_api: MCodeWebAPI | None = None
 
         # 注册 LLM 工具
+        media_operation = self._service._media_operation
         self._tools = [
             GenerateImageTool(
                 self._image,
                 cache_dir=_cache_dir,
+                operation=media_operation,
             ),
             GenerateVideoTool(
                 self._video,
@@ -365,8 +396,13 @@ class Main(star.Star):
                 data_dir=_data_dir,
                 cache_dir=_cache_dir,
                 extra_allowed_dirs=_extra_dirs,
+                operation=media_operation,
             ),
             QueryVideoTaskTool(self._video),
+            WaitVideoTaskTool(
+                self._video, self._video_poll_interval, self._video_timeout, _cache_dir,
+                operation=media_operation,
+            ),
             DownloadVideoTool(self._video, _data_dir, cache_dir=_cache_dir),
             WebSearchTool(self._search),
             DescribeImageTool(self._vision, _data_dir, extra_allowed_dirs=_extra_dirs),
@@ -385,40 +421,37 @@ class Main(star.Star):
             DeleteFileTool(self._files),
             SearchImagesTool(self._matrix, self._matrix_media, _cache_dir),
             self._reverse_image_tool,
-            GenerateMusicTool(self._matrix, self._matrix_media, _cache_dir),
-            GenerateSoundEffectTool(self._matrix, self._matrix_media, _cache_dir),
+            GenerateMusicTool(self._matrix, self._matrix_media, _cache_dir, operation=media_operation),
+            GenerateSoundEffectTool(self._matrix, self._matrix_media, _cache_dir, operation=media_operation),
         ]
         context.add_llm_tools(*self._tools)
+        self._background_tools = {t.name: t for t in self._tools if t.is_background_task}
 
-    def get_service(self, api_version: int = 1) -> MiniMaxService:
-        if type(api_version) is not int or api_version != 1:
-            raise ServiceError("unsupported_version")
-        return self._service
+    @filter.on_using_llm_tool()
+    async def mark_background_media(
+        self, event: AstrMessageEvent, tool: FunctionTool, tool_args: dict | None
+    ) -> None:
+        """按资源归属为宿主选中的权限包装补回后台标志。"""
+        original = self._background_tools.get(tool.name)
+        if original is None or tool is original:
+            return
+        ref = tool_ref(tool)
+        if ref.source == "plugin" and ref.name == tool.name and ref == tool_ref(original):
+            # 同一事件按序复用权限包装，每次都按本次参数设置模式。
+            tool.is_background_task = not (
+                isinstance(original, GenerateVideoTool) and (tool_args or {}).get("noWait") is True
+            )
 
     async def initialize(self) -> None:
-        # 先按登录账号补全 API Key，就绪状态才能反映真实可用性
-        await self._sync_login_key()
-        self._service._initialize()
-        self._web_api = MCodeWebAPI(self)
-        self._web_api.register()
-        try:
-            from .mmx import llm_provider as _llm_module
-
-            if _llm_module.register_provider_adapter_type():
-                logger.info(
-                    "[mmx] 供应商类型 minimax_code 已注册进 AstrBot 适配器表："
-                    "WebUI「模型供应商 → 添加供应商」的类型下拉可选 MiniMax Code"
-                )
-            else:
-                logger.warning(
-                    "[mmx] MiniMax Code 供应商类型注册未生效（当前 AstrBot 版本可能不支持）"
-                )
-        except Exception as e:
-            logger.warning(f"[mmx] MiniMax Code 供应商类型注册失败: {e}")
-        try:
+        self._service._check_closed()
+        async with AsyncExitStack() as rollback:
+            rollback.push_async_callback(self.terminate)
+            # 先按登录账号补全 API Key，就绪状态才能反映真实可用性
+            await self._sync_login_key()
+            self._service._check_closed()
             self._ensure_token_login_epoch()
-            from .mmx.llm_provider import set_token_source
-
+            register_provider_adapter_type(self)
+            logger.info("[mmx] 已注册 MiniMax Code 供应商适配器")
             set_token_source(
                 self._provider_token,
                 self._provider_refresh,
@@ -426,125 +459,120 @@ class Main(star.Star):
                 region_getter=self._provider_region,
                 effort_getter=self._provider_effort,
             )
-        except Exception as e:
-            logger.warning(f"[mmx] LLM 运行时来源绑定失败: {e}")
-        await self._sync_provider_source()
-        if self._auto_signin_enabled:
-            self._auto_signin_task = asyncio.create_task(self._auto_signin_loop())
-        self._started = True
-        self._ensure_key_quota_task()
+            self._web_api = MCodeWebAPI(self)
+            self._web_api.register()
+            await self._sync_provider_source()
+            self._service._check_closed()
+            if not owns_provider_adapter_type(self):
+                raise ValueError(f"供应商类型 {PROVIDER_TYPE} 已被其他实例接管")
+            self.context.service.provide((MiniMaxProtocol, self._service))
+            if self._auto_signin_enabled:
+                self._auto_signin_task = asyncio.create_task(self._auto_signin_loop())
+            self._started = True
+            self._ensure_key_quota_task()
+            self._service._initialize()
+            rollback.pop_all()
 
     async def terminate(self) -> None:
-        if self._auto_signin_task is not None:
-            self._auto_signin_task.cancel()
-            self._auto_signin_task = None
-        if self._key_quota_task is not None:
-            self._key_quota_task.cancel()
-            self._key_quota_task = None
-        await self._unregister_llm_provider()  # 仅回退路径的运行时实例需要注销
-        await self._sweep_native_provider_instances()
+        if self._terminate_task is None:
+            self._service._begin_close()
+            self._started = False
+            if owns_provider_adapter_type(self):
+                # 在最后一个模型退出实例表前标记热重载，供并行启动的新实例恢复配置。
+                setattr(self.context.provider_manager, _PROVIDER_HOT_FLAG, True)
+            self._terminate_task = asyncio.create_task(self._terminate())
+        await asyncio.shield(self._terminate_task)
+
+    async def _terminate(self) -> None:
+        async with AsyncExitStack() as cleanup:
+            cleanup.callback(self._service._finish_close)
+            cleanup.push_async_callback(self._client.close)
+            cleanup.push_async_callback(self._matrix_media.close)
+            cleanup.push_async_callback(self._oauth.close)
+            cleanup.push_async_callback(self._stop_integrations)
+            if self._web_api is not None:
+                cleanup.push_async_callback(self._web_api.close)
+            await self._service._drain()
+
+    async def _stop_integrations(self) -> None:
+        await cancel_tasks(self._auto_signin_task, self._key_quota_task)
+        self._auto_signin_task = self._key_quota_task = None
         try:
-            from .mmx import llm_provider as _llm_module
-        except Exception as e:
-            logger.warning(f"[mmx] 加载 llm_provider 模块失败，跳过供应商注销: {e}")
-        else:
-            # 无论是否走过运行时直注册，都清理模块级令牌/模型来源绑定
+            await self._unregister_llm_provider()
+            if owns_provider_adapter_type(self):
+                await self._sweep_native_provider_instances()
+        finally:
             try:
-                _llm_module.clear_token_source()
+                clear_token_source(self._provider_token)
             except Exception as e:
                 logger.warning(f"[mmx] 清理模块级令牌来源失败: {e}")
             try:
-                _llm_module.unregister_provider_adapter_type()
-                logger.info("[mmx] 已注销 MiniMax Code 供应商适配器")
+                if unregister_provider_adapter_type(self):
+                    logger.info("[mmx] 已注销 MiniMax Code 供应商适配器")
             except Exception as e:
                 logger.warning(f"[mmx] 注销 MiniMax Code 供应商适配器失败: {e}")
-        if self._web_api is not None:
-            await self._web_api.close()
-        self._service._begin_close()
-        if self._terminate_task is None:
 
-            async def cleanup():
-                try:
-                    await self._service._drain()
-                finally:
-                    try:
-                        try:
-                            await self._oauth.close()
-                            await self._matrix_media.close()
-                        finally:
-                            await self._client.close()
-                    finally:
-                        self._service._finish_close()
+    @asynccontextmanager
+    async def _matrix_login(self) -> AsyncIterator[bool]:
+        """在一次 Matrix 业务内只使用开始时的 OAuth 登录。"""
+        login = self._token_store.load()
+        if login is None or not login.login_epoch:
+            yield False
+            return
 
-            self._terminate_task = asyncio.create_task(cleanup())
-        await asyncio.shield(self._terminate_task)
-
-    async def _oauth_available(self) -> bool:
-        """生图路由谓词：刷新后仍有 OAuth 令牌才认为 Matrix 网关可用。"""
-        token = self._token_store.load()
-        if token and token.is_expired():
-            try:
-                refreshed = await self._oauth.refresh(
-                    token.refresh_token,
-                    token.region,
-                    login_epoch=token.login_epoch,
-                )
-            except OAuthError:
-                return False
-            self._token_store.save(refreshed)
-            token = refreshed
-        return token is not None
+        credentials = partial(
+            self._matrix_oauth_credentials, expected_epoch=login.login_epoch
+        )
+        _, token = await credentials()
+        refresh = partial(credentials, force_refresh=True)
+        with self._matrix.use_credentials(credentials, refresh):
+            yield bool(token)
 
     async def _matrix_credentials(self) -> tuple[str, str]:
-        """Matrix 凭据 (region, token)：优先 OAuth Token（临期自动刷新），回退静态 API Key。
-
-        仅在刷新令牌被服务端明确拒绝时清除登录态；网络等临时故障保留 Token。
-        """
-        token = self._token_store.load()
-        if token and token.is_expired():
-            async with self._refresh_lock:
-                token = self._token_store.load()  # 双检：可能已被并发请求刷新
-                if token and token.is_expired():
-                    try:
-                        refreshed = await self._oauth.refresh(
-                            token.refresh_token,
-                            token.region,
-                            login_epoch=token.login_epoch,
-                        )
-                    except OAuthError as e:
-                        if e.code in _REFRESH_FATAL_CODES:
-                            logger.warning(
-                                f"[mmx] 登录态已被服务端拒绝，清除本地 Token: {e}"
-                            )
-                            self._token_store.clear()
-                            token = None
-                        else:
-                            logger.warning(
-                                f"[mmx] OAuth Token 刷新失败（临时故障）: {e}"
-                            )
-                    else:
-                        self._token_store.save(refreshed)
-                        return refreshed.region, refreshed.access_token
-        if token and not token.is_expired():
-            return token.region, token.access_token
-        if self._static_keys:
+        region, token = await self._matrix_oauth_credentials()
+        if not token and self._static_keys:
             return self._region, self._static_keys[0]
-        return self._region, ""
+        return region, token
 
     async def _refresh_matrix_token(self) -> tuple[str, str]:
-        """401/403 后强制刷新 OAuth Token（加锁，防止轮换时并发覆盖）。仅 OAuth 模式有效。"""
+        return await self._matrix_oauth_credentials(force_refresh=True)
+
+    def _load_matrix_login(self, expected_epoch: str | None) -> OAuthToken | None:
+        token = self._token_store.load()
+        if expected_epoch is not None:
+            if token is None:
+                raise MiniMaxError(ErrorCategory.AUTH, LOGIN_HINT)
+            if token.login_epoch != expected_epoch:
+                raise MiniMaxError(ErrorCategory.AUTH, "MiniMax 账号已切换，请重新发起调用")
+        return token
+
+    async def _matrix_oauth_credentials(
+        self, *, force_refresh: bool = False, expected_epoch: str | None = None
+    ) -> tuple[str, str]:
+        token = self._load_matrix_login(expected_epoch)
+        if token is None:
+            return self._region, ""
+        if not force_refresh and not token.is_expired():
+            return token.region, token.access_token
+
         async with self._refresh_lock:
-            token = self._token_store.load()
-            if not token:
+            current = self._load_matrix_login(expected_epoch)
+            if current is None or current.login_epoch != token.login_epoch:
                 return self._region, ""
+            if current != token and not current.is_expired():
+                return current.region, current.access_token
             try:
                 refreshed = await self._oauth.refresh(
-                    token.refresh_token, token.region, login_epoch=token.login_epoch
+                    current.refresh_token, current.region, login_epoch=current.login_epoch
                 )
-            except OAuthError as e:
-                if e.code in _REFRESH_FATAL_CODES:
+            except OAuthError as exc:
+                same_login = self._load_matrix_login(expected_epoch) == current
+                if same_login and exc.code in _REFRESH_FATAL_CODES:
                     self._token_store.clear()
-                logger.warning(f"[mmx] 强制刷新 Token 失败: {e}")
+                logger.warning(f"[mmx] OAuth Token 刷新失败: {exc}")
+                return self._region, ""
+            # 刷新期间发生登出或换账号时，旧响应不能恢复或覆盖当前登录。
+            if self._load_matrix_login(expected_epoch) != current:
                 return self._region, ""
             self._token_store.save(refreshed)
             return refreshed.region, refreshed.access_token
@@ -565,6 +593,7 @@ class Main(star.Star):
         Key 按登录 epoch 持久化一次；重新登录（epoch 变化）或 refetch 时重新获取，
         区域跟随登录。返回当前是否有可用的开放平台 Key。
         """
+        generation = self._login_generation
         self._ensure_token_login_epoch()
         token = self._token_store.load()
         key = ""
@@ -578,7 +607,12 @@ class Main(star.Star):
                 except (MiniMaxError, httpx.HTTPError) as e:
                     # 网络故障同样只记录：启动期不能因账户接口不可达而中断插件初始化
                     logger.warning(f"[mmx] 获取登录账号的开放平台 API Key 失败: {e}")
-                else:
+                if (
+                    not self._login_is_current(generation)
+                    or self._load_matrix_login(token.login_epoch) is None
+                ):
+                    return self._has_open_key()
+                if key:
                     self._api_key_store.save(token.login_epoch, key)
 
         keys = unique_keys([*self._static_keys, key])
@@ -675,36 +709,29 @@ class Main(star.Star):
     async def _register_llm_provider(self) -> bool:
         """按登录账号注册或切换运行时 MiniMax Code 供应商。"""
         token = self._token_store.load()
-        if not token:
+        if not token or not owns_provider_adapter_type(self):
             return False
-        try:
-            if token.ensure_login_epoch():
-                self._token_store.save(token)
-            if self._llm_provider is not None:
-                if (
-                    self._llm_provider_login_epoch == token.login_epoch
-                    and self._llm_provider_region == token.region
-                ):
-                    return True
-                await self._unregister_llm_provider()
-            from .mmx.llm_provider import (
-                PROVIDER_ID,
-                MiniMaxCodeProvider,
-                set_token_source,
-            )
-
-            set_token_source(
-                self._provider_token,
-                self._provider_refresh,
-                credentials_getter=self._provider_credentials,
-                region_getter=self._provider_region,
-                effort_getter=self._provider_effort,
-            )
-        except Exception as e:
-            logger.warning(
-                f"[mmx] AstrBot 供应商 API 不可用，跳过 LLM Provider 注册: {e}"
-            )
-            return False
+        if token.ensure_login_epoch():
+            self._token_store.save(token)
+        manager = self.context.provider_manager
+        if self._llm_provider is not None:
+            if (
+                self._llm_provider_login_epoch == token.login_epoch
+                and self._llm_provider_region == token.region
+                and manager.inst_map.get(PROVIDER_ID) is self._llm_provider
+            ):
+                return True
+            await self._unregister_llm_provider()
+            if not owns_provider_adapter_type(self):
+                return False
+        previous = manager.inst_map.get(PROVIDER_ID)
+        if previous is not None:
+            previous_owner = getattr(previous, "_mmx_runtime_owner", None)
+            if (
+                type(previous) is not MiniMaxCodeProvider
+                or getattr(previous_owner, "_llm_provider", None) is not previous
+            ):
+                raise ValueError(f"供应商类型 {PROVIDER_TYPE} 的运行时 ID {PROVIDER_ID} 已被占用")
         provider = MiniMaxCodeProvider(
             region=token.region,
             token_getter=self._provider_token,
@@ -713,28 +740,34 @@ class Main(star.Star):
             region_getter=self._provider_region,
             effort_getter=self._provider_effort,
         )
+        provider._mmx_runtime_owner = self
         self._llm_provider = provider
         self._llm_provider_login_epoch = token.login_epoch
         self._llm_provider_region = token.region
         try:
-            manager = self.context.provider_manager
-            # 卸载旧实例（插件重载场景），避免同 id 重复注册
-            manager.provider_insts[:] = [
-                p
-                for p in manager.provider_insts
-                if getattr(p, "provider_config", {}).get("id") != PROVIDER_ID
-            ]
+            if previous is not None:
+                self._detach_provider_instance(previous)
             manager.provider_insts.append(provider)
             manager.inst_map[PROVIDER_ID] = provider
-        except Exception as e:
-            logger.warning(f"[mmx] LLM Provider 注册失败: {e}")
+        except Exception:
             await self._unregister_llm_provider()
-            return False
+            raise
         logger.info(
             f"[mmx] MiniMax Code LLM Provider 已注册（{PROVIDER_ID}），"
             "请在 WebUI 会话/Agent 设置中选择该供应商"
         )
         return True
+
+    def _detach_provider_instance(self, provider: MiniMaxCodeProvider) -> None:
+        manager = self.context.provider_manager
+        pid = provider.provider_config["id"]
+        if manager.inst_map.get(pid) is provider:
+            del manager.inst_map[pid]
+        manager.provider_insts[:] = [
+            inst for inst in manager.provider_insts if inst is not provider
+        ]
+        if getattr(manager, "curr_provider_inst", None) is provider:
+            manager.curr_provider_inst = None
 
     async def _unregister_llm_provider(self) -> None:
         provider = self._llm_provider
@@ -743,13 +776,7 @@ class Main(star.Star):
             self._llm_provider_region = ""
             return
         try:
-            from .mmx.llm_provider import PROVIDER_ID
-
-            manager = self.context.provider_manager
-            manager.provider_insts[:] = [
-                p for p in manager.provider_insts if p is not provider
-            ]
-            manager.inst_map.pop(PROVIDER_ID, None)
+            self._detach_provider_instance(provider)
         except Exception as e:
             logger.warning(f"[mmx] 注销运行时 LLM Provider 失败: {e}")
 
@@ -763,6 +790,8 @@ class Main(star.Star):
 
     async def _sync_provider_source(self) -> None:
         """按开关同步提供商源；开关只控制配置写入，不影响实例恢复。"""
+        if not owns_provider_adapter_type(self):
+            return
         if not self._auto_create_provider_source:
             self._provider_source_state = "disabled"
             self._provider_source_warning = ""
@@ -781,25 +810,8 @@ class Main(star.Star):
         """
         self._provider_source_warning = ""
         self._provider_source_state = ""
-        try:
-            from .mmx.llm_provider import (
-                API_BASE_PLACEHOLDER,
-                API_KEY_NOTICE,
-                MANAGED_BY,
-                MODEL_CONTEXT_TOKENS,
-                PROVIDER_SOURCE_ID,
-                PROVIDER_TYPE,
-            )
-        except ImportError:
-            # AstrBot 供应商 API 不可用的环境（离线测试桩）直接跳过
-            return
-
-        try:
-            config = self.context.get_config()
-            manager = self.context.provider_manager
-        except Exception as e:
-            logger.warning(f"[mmx] 读取 AstrBot 供应商配置失败，跳过提供商源注册: {e}")
-            return
+        config = self.context.get_config()
+        manager = self.context.provider_manager
 
         sources = config.setdefault("provider_sources", [])
         if manager.provider_sources_config is not sources:
@@ -848,9 +860,6 @@ class Main(star.Star):
                 }
             )
             dirty = True
-            logger.info(
-                "[mmx] 已写入提供商源 mmx_minimax_code（模型供应商页可见，可添加自定义模型）"
-            )
 
         providers = config.setdefault("provider", [])
         for model, context_tokens in MODEL_CONTEXT_TOKENS.items():
@@ -871,56 +880,50 @@ class Main(star.Star):
             dirty = True
 
         if dirty:
+            saved = await config.save_config_async()
+            if saved and existing is None:
+                logger.info("[mmx] 已保存 MiniMax Code 提供商源 %s", PROVIDER_SOURCE_ID)
+
+
+    async def _retire_native_providers(self, *, stale_only: bool) -> tuple[int, int]:
+        """按类的来源识别旧模块，只关闭仍占有该 ID 的原生实例。"""
+        manager = self.context.provider_manager
+        terminated = failed = 0
+        for inst in list(manager.provider_insts):
+            if not owns_provider_adapter_type(self):
+                break
+            cls = type(inst)
+            if (
+                cls.__module__ != MiniMaxCodeProvider.__module__
+                or cls.__qualname__ != MiniMaxCodeProvider.__qualname__
+                or (stale_only and cls is MiniMaxCodeProvider)
+                or getattr(inst, "_mmx_runtime_owner", None) is not None
+            ):
+                continue
+            pid = inst.provider_config["id"]
+            if manager.inst_map.get(pid) is not inst:
+                continue
+            # 宿主按 ID 在 await 后删除映射；这里先摘下旧对象，再等待它关闭。
+            self._detach_provider_instance(inst)
             try:
-                await config.save_config_async()
-            except Exception as e:
-                logger.warning(f"[mmx] 提供商源配置落盘失败（重启后仍会生效）: {e}")
-
-
-    async def _sweep_native_provider_instances(self) -> None:
-        """插件卸载/重载时终止并移除全部 MiniMax Code 类型实例。
-
-        运行时直注册实例由 _unregister_llm_provider 处理，其他类型实例不动；
-        每次成功读取 ProviderManager 都打热重载标记，供 initialize 恢复（含零实例）。
-        """
-        try:
-            from .mmx.llm_provider import PROVIDER_TYPE
-
-            manager = self.context.provider_manager
-            insts = list(manager.provider_insts)
-        except Exception as e:
-            logger.warning(f"[mmx] 读取供应商管理器失败，跳过旧 MiniMax Code 实例清理: {e}")
-            return
-        stale = [
-            inst
-            for inst in insts
-            if inst is not self._llm_provider
-            and isinstance(getattr(inst, "provider_config", None), dict)
-            and inst.provider_config.get("type") == PROVIDER_TYPE
-        ]
-        terminated = 0
-        failed = 0
-        for inst in stale:
-            pid = str(inst.provider_config.get("id") or "")
-            try:
-                await manager.terminate_provider(pid)
+                await inst.terminate()
                 terminated += 1
             except Exception as e:
+                if owns_provider_adapter_type(self) and pid not in manager.inst_map:
+                    manager.inst_map[pid] = inst
+                    manager.provider_insts.append(inst)
                 failed += 1
                 logger.warning(f"[mmx] 终止旧 MiniMax Code 实例 {pid} 失败: {e}")
-        # 热标记不依赖 stale：上次加载失败或实例已被移除时，重载后同样要按
-        # 配置补加载；真正冷启动由 initialize 时无任何实例的判据区分
-        setattr(manager, _PROVIDER_HOT_FLAG, True)
-        if stale:
-            if failed:
-                logger.info(
-                    f"[mmx] 已终止 {terminated} 个旧 MiniMax Code 供应商实例，"
-                    f"{failed} 个终止失败，重载后自动恢复"
-                )
-            else:
-                logger.info(
-                    f"[mmx] 已终止 {len(stale)} 个旧 MiniMax Code 供应商实例，重载后自动恢复"
-                )
+        return terminated, failed
+
+    async def _sweep_native_provider_instances(self) -> None:
+        terminated, failed = await self._retire_native_providers(stale_only=False)
+        if terminated or failed:
+            failures = f"{failed} 个终止失败，" if failed else ""
+            logger.info(
+                f"[mmx] 已终止 {terminated} 个旧 MiniMax Code 供应商实例，"
+                f"{failures}重载后自动恢复"
+            )
 
     async def _recover_provider_instances(self) -> None:
         """热环境（插件重载或登录同步）下恢复 MiniMax Code 原生供应商实例。
@@ -928,23 +931,16 @@ class Main(star.Star):
         终止旧模块残留实例，按启用的 minimax_code 来源下仍启用的模型条目补加载
         （来源禁用或配置格式异常时跳过）；健康实例跳过；冷启动交给 AstrBot 原生加载。
         """
-        try:
-            from .mmx.llm_provider import PROVIDER_TYPE, MiniMaxCodeProvider
-        except ImportError:
+        if not owns_provider_adapter_type(self):
             return
-        try:
-            manager = self.context.provider_manager
-            config = self.context.get_config()
-            hot = getattr(manager, _PROVIDER_HOT_FLAG, False) or bool(
-                manager.provider_insts or manager.inst_map
-            )
-        except Exception as e:
-            logger.warning(f"[mmx] 读取供应商配置失败，跳过 MiniMax Code 实例恢复: {e}")
-            return
+        manager = self.context.provider_manager
+        config = self.context.get_config()
+        hot = getattr(manager, _PROVIDER_HOT_FLAG, False) or bool(
+            manager.provider_insts or manager.inst_map
+        )
         if not hot:
             logger.debug("[mmx] 冷启动：MiniMax Code 实例交由 AstrBot 原生加载")
             return
-        retryable = False
         provider_sources = config.get("provider_sources")
         provider_entries = config.get("provider")
         if not isinstance(provider_sources, list) or not isinstance(
@@ -969,38 +965,20 @@ class Main(star.Star):
             and source_types.get(entry.get("provider_source_id")) == PROVIDER_TYPE
             and entry.get("provider_source_id") not in disabled_sources
         ]
-        stale = [
-            inst
-            for inst in list(manager.provider_insts)
-            if inst is not self._llm_provider
-            and isinstance(getattr(inst, "provider_config", None), dict)
-            and inst.provider_config.get("type") == PROVIDER_TYPE
-            and not isinstance(inst, MiniMaxCodeProvider)
-        ]
-        terminated = 0
-        terminated_failed = 0
-        for inst in stale:
-            pid = str(inst.provider_config.get("id") or "")
-            try:
-                await manager.terminate_provider(pid)
-                terminated += 1
-            except Exception as e:
-                terminated_failed += 1
-                retryable = True
-                logger.warning(f"[mmx] 终止旧 MiniMax Code 实例 {pid} 失败: {e}")
-        loaded = 0
-        load_failed = 0
+        terminated, terminated_failed = await self._retire_native_providers(stale_only=True)
+        loaded = load_failed = 0
         for entry in entries:
+            if not owns_provider_adapter_type(self):
+                return
             pid = str(entry.get("id") or "")
             if not entry.get("enable", True):
                 continue
-            if isinstance(manager.inst_map.get(pid), MiniMaxCodeProvider):
+            if pid in manager.inst_map:
                 continue
             try:
                 await manager.load_provider(dict(entry))
             except Exception as e:
                 load_failed += 1
-                retryable = True
                 logger.warning(
                     f"[mmx] 恢复 MiniMax Code 模型 {pid} 失败"
                     f"（下次同步或重载插件可重试）: {e}"
@@ -1008,7 +986,6 @@ class Main(star.Star):
                 continue
             if pid not in manager.inst_map:
                 load_failed += 1
-                retryable = True
                 logger.warning(f"[mmx] 模型 {pid} 加载后未进入实例表（可能被 AstrBot 跳过）")
                 continue
             loaded += 1
@@ -1018,15 +995,16 @@ class Main(star.Star):
                 f"[mmx] MiniMax Code 实例恢复结果：成功终止 {terminated} 个旧实例，"
                 f"成功加载 {loaded} 个模型，{pending} 项待重试失败"
             )
-        elif stale or loaded:
+        elif terminated or loaded:
             logger.info(
-                f"[mmx] MiniMax Code 实例恢复完成：终止 {len(stale)} 个旧实例，"
+                f"[mmx] MiniMax Code 实例恢复完成：终止 {terminated} 个旧实例，"
                 f"加载 {loaded} 个模型"
             )
         else:
             logger.debug("[mmx] MiniMax Code 实例均为最新，无需恢复")
         # 有待恢复失败项时保留热标记，下次同步或显式恢复可重试
-        setattr(manager, _PROVIDER_HOT_FLAG, retryable)
+        if owns_provider_adapter_type(self):
+            setattr(manager, _PROVIDER_HOT_FLAG, bool(pending))
 
     async def _auto_signin_loop(self) -> None:
         """自动签到：启动即巡检一次，此后每 30 分钟一次；上游按天幂等，本地仅省调用。"""
@@ -1082,6 +1060,7 @@ class Main(star.Star):
 
     async def _run_login_flow(self, event: AstrMessageEvent):
         """两阶段登录：1) 会话内选择区域；2) 设备授权 + 自动轮询绑定。"""
+        generation = self._login_generation
         yield event.plain_result(
             "请选择 MiniMax 账号服务区域：\n"
             "1. 国内站 (cn) - https://account.minimax.cn\n"
@@ -1122,6 +1101,9 @@ class Main(star.Star):
             yield event.plain_result("已取消登录。")
             return
 
+        if not self._login_is_current(generation):
+            yield event.plain_result("本次登录已取消。")
+            return
         try:
             auth_info = await self._oauth.start_device_authorization(region)
         except OAuthError as e:
@@ -1134,6 +1116,9 @@ class Main(star.Star):
             f"⏳ 有效期：{max(1, auth_info.expires_in // 60)} 分钟\n"
             "授权完成后，Bot 将自动完成登录绑定。"
         )
+        if not self._login_is_current(generation):
+            yield event.plain_result("本次登录已取消。")
+            return
         try:
             token = await self._oauth.poll_device_token(auth_info, region, max_wait=600)
         except OAuthError as e:
@@ -1144,11 +1129,18 @@ class Main(star.Star):
             else:
                 yield event.plain_result(f"登录失败: {e}")
             return
+        if not self._login_is_current(generation):
+            yield event.plain_result("本次登录已取消。")
+            return
         self._token_store.save(token)
         has_key = await self._sync_login_key(refetch=True)
         from .mmx.llm_provider import DEFAULT_MODELS
 
-        await self._sync_provider_source()
+        if self._login_is_current(generation):
+            await self._sync_provider_source()
+        if not self._login_is_current(generation):
+            yield event.plain_result("本次登录已取消。")
+            return
         state = self._provider_source_state
         if state == "user_managed":
             extra = (
@@ -1180,18 +1172,29 @@ class Main(star.Star):
             + self._login_key_notice(has_key)
         )
 
+    def _login_is_current(self, generation: int) -> bool:
+        return self._terminate_task is None and generation == self._login_generation
+
+    async def _logout(self) -> bool:
+        self._login_generation += 1
+        token = self._token_store.load()
+        self._token_store.clear()
+        self._api_key_store.clear()
+        await self._sync_login_key()
+        if self._web_api is not None:
+            await self._web_api.cancel_login_sessions()
+        if token is None:
+            return False
+        await self._oauth.revoke(token.refresh_token, token.region)
+        return True
+
     @filter.permission_type(filter.PermissionType.ADMIN)
     @mmx_group.command("logout")
     async def mmx_logout(self, event: AstrMessageEvent):
         """退出 MiniMax 账号登录并清除本地 Token。"""
-        token = self._token_store.load()
-        if not token:
+        if not await self._logout():
             yield event.plain_result("当前未登录 MiniMax 账号。")
             return
-        await self._oauth.revoke(token.refresh_token, token.region)
-        self._token_store.clear()
-        self._api_key_store.clear()
-        await self._sync_login_key()
         await self._unregister_llm_provider()
         yield event.plain_result(
             "已退出 MiniMax 账号登录。\n"
@@ -1410,6 +1413,44 @@ class Main(star.Star):
             return
         yield event.plain_result(format_reverse_results(items))
 
+    def _start_media_command(
+        self, event: AstrMessageEvent, results: AsyncGenerator[MessageChain, None],
+    ) -> bool:
+        """登记直接指令的后台任务，向发起会话回送结果。"""
+        stop = active_event_registry.get_background_stop_signal(event)
+        if stop.is_set():
+            return False
+        umo = event.unified_msg_origin
+
+        async def deliver() -> None:
+            try:
+                with self._service._media_operation():
+                    if stop.is_set():
+                        return
+                    async with aclosing(results):
+                        message = await anext(results)
+                    self._service._check_closed()
+                    if not stop.is_set():
+                        await self._send_media_result(event, umo, message)
+            except Exception:
+                logger.exception("[mmx] 无法向 %s 回送媒体指令结果", umo)
+
+        with self._service._media_operation():
+            task = asyncio.create_task(deliver())
+            active_event_registry.register_background_task(event, task)
+        return True
+
+    async def _send_media_result(
+        self, event: AstrMessageEvent, umo: str, message: MessageChain,
+    ) -> None:
+        if event.platform_meta.support_proactive_message:
+            try:
+                if await self.context.send_message(umo, message):
+                    return
+            except NotImplementedError:
+                pass
+        await event.send(message)
+
     @mmx_group.command("music")
     async def mmx_music(self, event: AstrMessageEvent, *, prompt: str = ""):
         """AI 音乐生成。用法: /mmx music <提示词> [--lyrics 歌词] [--format mp3]"""
@@ -1424,7 +1465,10 @@ class Main(star.Star):
         except DirectCommandError as e:
             yield event.plain_result(str(e))
             return
-        yield event.plain_result("🎵 音乐生成中（可能需要几分钟）...")
+        if self._start_media_command(event, self._music_results(event, args)):
+            yield event.plain_result("音乐已转入后台生成，完成后会发到本会话。")
+
+    async def _music_results(self, event: AstrMessageEvent, args: MusicCommandArgs):
         try:
             item = await self._matrix.batch_text_to_music(
                 args.prompt, args.lyrics, args.audio_format
@@ -1437,7 +1481,8 @@ class Main(star.Star):
             yield event.plain_result(f"音乐生成失败: {e}")
             return
         async for result in self._deliver_audio(
-            event, item, f"mmx_music_{int(_time.time() * 1000)}.{args.audio_format}"
+            event, item, f"mmx_music_{uuid.uuid4().hex}.{args.audio_format}",
+            record_type=_WebChatMusicRecord if event.get_platform_name() == "webchat" else Record,
         ):
             yield result
 
@@ -1459,11 +1504,13 @@ class Main(star.Star):
             yield event.plain_result(f"音效生成失败: {e}")
             return
         async for result in self._deliver_audio(
-            event, item, f"mmx_sfx_{int(_time.time() * 1000)}.mp3"
+            event, item, f"mmx_sfx_{uuid.uuid4().hex}.mp3"
         ):
             yield result
 
-    async def _deliver_audio(self, event: AstrMessageEvent, item: dict, filename: str):
+    async def _deliver_audio(
+        self, event: AstrMessageEvent, item: dict, filename: str, *, record_type: type[Record] = Record,
+    ):
         """下载生成音频到临时目录并以语音组件发送，失败回退链接。"""
         output_url = str(item.get("output_url") or "")
         if not output_url:
@@ -1478,7 +1525,7 @@ class Main(star.Star):
             logger.warning(f"[mmx] 音频下载失败: {e}")
             yield event.plain_result(f"音频下载失败，可直接访问：\n{output_url}")
             return
-        yield event.chain_result([Record(file=str(path))])
+        yield event.chain_result([record_type(file=str(path))])
 
     async def _handle_speech_transcribe(self, event: AstrMessageEvent, raw_args: str):
         try:
@@ -1579,7 +1626,7 @@ class Main(star.Star):
 
         out_path = (
             self._cache_dir
-            / f"mmx_speech_{int(_time.time() * 1000)}.{args.audio_format}"
+            / f"mmx_speech_{uuid.uuid4().hex}.{args.audio_format}"
         )
         try:
             saved_path = await self._speech.save(result, str(out_path))
@@ -1746,11 +1793,6 @@ class Main(star.Star):
         except DirectCommandError as e:
             yield event.plain_result(str(e))
             return
-        if not raw_args:
-            yield event.plain_result(
-                "用法: /mmx video <描述> [--first-frame <图片>] [--no-wait]"
-            )
-            return
         try:
             first_frame_ref = args.first_frame
             last_frame_ref = args.last_frame
@@ -1810,9 +1852,18 @@ class Main(star.Star):
                     "--subject-image 不能与 --first-frame/--last-frame 同时使用"
                 )
                 return
-            selected_model, _ = self._video.resolve_generation_model(
+            selected_model, h3 = self._video.resolve_generation_model(
                 args.model, first_frame_ref, last_frame_ref, subject_image_ref
             )
+            if not args.no_wait and args.poll_interval is not None and args.poll_interval <= 0:
+                raise DirectCommandError("--poll-interval 必须为正整数秒")
+            if h3:
+                h3.parameters(
+                    selected_model, duration=args.duration, resolution=args.resolution, ratio=args.ratio,
+                    has_frame=bool(first_frame_ref or last_frame_ref), has_reference=False,
+                )
+            elif any(value is not None for value in (args.duration, args.resolution, args.ratio)):
+                raise DirectCommandError("duration、resolution 和 ratio 仅支持 H3 视频模型")
             first_frame = (
                 await resolve_image(
                     first_frame_ref,
@@ -1854,6 +1905,24 @@ class Main(star.Star):
                 if subject_image_ref
                 else None
             )
+        except Exception as e:
+            yield event.plain_result(f"视频生成失败: {e}")
+            return
+
+        results = self._video_results(event, args, selected_model, first_frame, last_frame, subject_reference)
+        if args.no_wait:
+            with self._service._media_operation():
+                async with aclosing(results):
+                    reply = await anext(results)
+            yield reply
+        elif self._start_media_command(event, results):
+            yield event.plain_result("视频已转入后台生成，完成后会发到本会话。")
+
+    async def _video_results(
+        self, event: AstrMessageEvent, args: VideoCommandArgs, selected_model: str,
+        first_frame: str | None, last_frame: str | None, subject_reference: list[dict] | None,
+    ):
+        try:
             result = await self._video.generate(
                 prompt=args.prompt,
                 model=selected_model,
@@ -1877,43 +1946,31 @@ class Main(star.Star):
                 )
                 return
 
-            yield event.plain_result(f"⏳ 视频生成中（最长 {self._video_timeout}s）...")
             try:
-                final = await self._video.wait_for_completion(
-                    task_id,
+                final, saved = await wait_and_download_video(
+                    self._video, task_id, model=selected_model,
                     poll_interval=args.poll_interval or self._video_poll_interval,
-                    timeout=self._video_timeout,
-                    model=selected_model,
+                    timeout=self._video_timeout, cache_dir=str(self._cache_dir),
                 )
-                fid = final.get("file_id", "")
-                v2_url = final.get("video_url", "")
-                if not fid and not v2_url:
-                    yield event.plain_result("视频生成完成，但未返回可下载文件。")
-                    return
-
-                try:
-                    safe_task_id = (
-                        task_id
-                        if re.fullmatch(r"[A-Za-z0-9_-]+", str(task_id))
-                        else uuid.uuid4().hex
-                    )
-                    video_path = str(self._cache_dir / f"mmx_video_{safe_task_id}.mp4")
-                    saved = await self._video.download(
-                        fid, video_path, video_url=v2_url or None
-                    )
-                    yield event.chain_result([Video(file=saved)])
-                except Exception as e:
-                    logger.warning(f"[mmx] 视频下载失败: {e}")
-                    if v2_url:
-                        yield event.chain_result([Video(file=v2_url)])
-                    else:
-                        yield event.plain_result(
-                            "视频生成完成，但下载失败，无法直接发送视频。"
-                        )
             except TimeoutError:
                 yield event.plain_result(
                     f"⏰ 视频生成超时。{task_info}，请前往 MiniMax 控制台查看。"
                 )
+                return
+            if saved:
+                if event.get_platform_name() == "webchat":
+                    yield event.chain_result([Comp.File(name=Path(saved).name, file=saved)])
+                else:
+                    yield event.chain_result([Video(file=saved)])
+            elif url := final.get("video_url"):
+                if event.get_platform_name() == "webchat":
+                    yield event.plain_result(f"视频下载失败，可直接访问：\n{url}")
+                else:
+                    yield event.chain_result([Video(file=url)])
+            elif final.get("file_id"):
+                yield event.plain_result("视频生成完成，但下载失败，无法直接发送视频。")
+            else:
+                yield event.plain_result("视频生成完成，但未返回可下载文件。")
         except MiniMaxError as e:
             yield event.plain_result(friendly_message(e))
         except Exception as e:

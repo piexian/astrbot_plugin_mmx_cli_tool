@@ -23,6 +23,7 @@ from astrbot.api import logger
 from astrbot.api.web import error_response, file_response, request, stream_response
 
 from .canvas_store import CanvasStore, CanvasStoreError
+from .llm_provider import clear_http_observer, set_http_observer
 from .endpoints import OAUTH_CLIENT_ID
 from .errors import ErrorCategory, MiniMaxError, friendly_message
 from .media_transfer import IMAGE_EXTENSIONS, MediaTransferError, guess_mime_type
@@ -37,6 +38,7 @@ from .quota_usage import (
     quota_window_label,
 )
 from .runtime_logs import RuntimeLogHub
+from .lifecycle import cancel_tasks
 from .utils import resolve_data_path
 
 PLUGIN_NAME = "astrbot_plugin_mmx_cli_tool"
@@ -396,7 +398,6 @@ class MCodeWebAPI:
             ),
         )
         self._login_sessions: dict[str, LoginSession] = {}
-        self._registered: list[tuple[str, tuple[str, ...]]] = []
         self._closed = False
 
     def _on_runtime_entry(self, entry: dict[str, Any]) -> None:
@@ -415,49 +416,33 @@ class MCodeWebAPI:
 
     def _bind_http_observers(self, observer: Callable[..., Any] | None) -> None:
         plugin = self._plugin
-        for attr in ("_client", "_oauth", "_matrix_media"):
-            target = getattr(plugin, attr, None)
-            setter = getattr(target, "set_http_observer", None)
-            if callable(setter):
-                setter(observer)
-        try:
-            from . import llm_provider as _llm_provider
-
-            _llm_provider.set_http_observer(observer)
-        except Exception:  # noqa: BLE001 - llm_provider 可选
-            pass
+        for client in (plugin._client, plugin._oauth, plugin._matrix_media):
+            client.set_http_observer(observer)
+        if observer is None:
+            clear_http_observer(self._runtime_logs.record_http)
+        else:
+            set_http_observer(observer)
 
     def register(self) -> None:
-        """批量注册路由；宿主不支持 register_web_api 时降级为仅聊天指令。"""
+        """注册本实例的工作台路由和日志观察器。"""
         self._runtime_logs.attach()
         self._bind_http_observers(self._runtime_logs.record_http)
         context = self._plugin.context
-        register = getattr(context, "register_web_api", None)
-        if not callable(register):
-            logger.warning(
-                "[mmx-web] 当前 AstrBot 版本不支持 register_web_api，工作台不可用"
-            )
-            return
         for endpoint, handler_name, methods, desc in self.ROUTES:
             route = f"{API_PREFIX}/{endpoint}"
-            register(route, getattr(self, handler_name), methods, desc)
-            self._registered.append((route, tuple(methods)))
-        logger.info(f"[mmx-web] 已注册 {len(self._registered)} 条工作台 Web API 路由")
+            context.register_web_api(route, getattr(self, handler_name), methods, desc)
+        logger.info(f"[mmx-web] 已注册 {len(self.ROUTES)} 条工作台 Web API 路由")
 
     async def close(self) -> None:
         """注销本实例路由并停止后台轮询与 SSE 连接。"""
         self._closed = True
+        await self.cancel_login_sessions()
         self._bind_http_observers(None)
         self._runtime_logs.detach()
-        context = self._plugin.context
-        registered = getattr(context, "registered_web_apis", None)
-        if isinstance(registered, list) and self._registered:
-            owned = set(self._registered)
-            registered[:] = [
-                api for api in registered if (api[0], tuple(api[2])) not in owned
-            ]
-        self._registered.clear()
-        self._cancel_login_sessions()
+        registered = self._plugin.context.registered_web_apis
+        registered[:] = [
+            api for api in registered if getattr(api[1], "__self__", None) is not self
+        ]
 
     # ---------------------------------------------------------------- 通用封装
 
@@ -540,7 +525,7 @@ class MCodeWebAPI:
 
     async def _status_payload(self) -> dict[str, Any]:
         plugin = self._plugin
-        service_status = plugin._service.get_status()
+        service_status = await plugin._service.get_status()
         state = str(service_status.get("state") or "initializing")
         mapped = {
             "ready": "ready",
@@ -581,7 +566,7 @@ class MCodeWebAPI:
             "provider_source_state": str(
                 getattr(plugin, "_provider_source_state", "") or ""
             ),
-            "capabilities": list(plugin._service.capabilities().get("features", [])),
+            "capabilities": (await plugin._service.capabilities())["features"],
             "views": [VIEW_NAME],
         }
 
@@ -1045,27 +1030,29 @@ class MCodeWebAPI:
 
     # ---------------------------------------------------------------- OAuth
 
-    def _cancel_login_sessions(self) -> None:
-        for session in self._login_sessions.values():
-            if session.task is not None and not session.task.done():
-                session.task.cancel()
-        self._login_sessions.clear()
-
-    def _prune_login_sessions(self) -> None:
+    async def cancel_login_sessions(self, *, expired_only: bool = False) -> None:
         deadline = time.time() - LOGIN_SESSION_GRACE_SECONDS
-        expired = [
-            key
-            for key, session in self._login_sessions.items()
-            if session.expires_at < deadline
-        ]
-        for key in expired:
-            session = self._login_sessions.pop(key)
-            if session.task is not None and not session.task.done():
-                session.task.cancel()
+        sessions = tuple(
+            session for session in self._login_sessions.values()
+            if not expired_only or session.expires_at < deadline
+        )
+        for session in sessions:
+            session.status = "cancelled"
+        await cancel_tasks(*(session.task for session in sessions))
+        for session in sessions:
+            self._login_sessions.pop(session.session_id, None)
 
-    async def _poll_login(self, session: LoginSession) -> None:
+    async def _poll_login(self, session: LoginSession, generation: int) -> None:
         plugin = self._plugin
         command = f"OAuth.poll({session.region})"
+
+        def active() -> bool:
+            return (
+                session.status == "pending"
+                and not self._closed
+                and plugin._login_is_current(generation)
+            )
+
         try:
             token = await plugin._oauth.poll_device_token(
                 session.auth, session.region, max_wait=session.auth.expires_in
@@ -1092,6 +1079,8 @@ class MCodeWebAPI:
                 source="oauth", level="error", command=command, detail=session.message
             )
             return
+        if not active():
+            return
         plugin._token_store.save(token)
         # 与 /mmx login 命令路径一致：登录后按开关同步提供商源与默认模型
         # （请求区域由 Provider 实例跟随登录态，无需写入源配置）。
@@ -1099,10 +1088,14 @@ class MCodeWebAPI:
             await plugin._sync_provider_source()
         except Exception as exc:  # noqa: BLE001 - 登录已成功，源初始化失败仅记录
             logger.warning(f"[mmx-web] 登录后初始化 LLM 提供商源失败: {exc}")
+        if not active():
+            return
         try:
             await plugin._sync_login_key(refetch=True)
         except Exception as exc:  # noqa: BLE001 - 登录已成功，获取 Key 失败仅记录
             logger.warning(f"[mmx-web] 登录后获取开放平台 API Key 失败: {exc}")
+        if not active():
+            return
         session.status = "authorized"
         session.token_expires_at = int(token.expires_at)
         session.message = "授权完成，已保存登录凭据"
@@ -1113,11 +1106,18 @@ class MCodeWebAPI:
             detail=f"{OAUTH_CLIENT_ID} 设备授权完成，Matrix 工具已切换到 OAuth 凭据",
         )
 
+    def _check_login_start(self, generation: int) -> None:
+        if self._closed or not self._plugin._login_is_current(generation):
+            raise BridgeError("本次登录已取消，请重新发起授权", 409)
+
     async def _oauth_start_payload(self) -> dict[str, Any]:
         plugin = self._plugin
+        generation = plugin._login_generation
         region = self._region((await self._body()).get("region"))
+        await self.cancel_login_sessions(expired_only=True)
+        self._check_login_start(generation)
         auth = await plugin._oauth.start_device_authorization(region)
-        self._prune_login_sessions()
+        self._check_login_start(generation)
         session_id = uuid.uuid4().hex
         session = LoginSession(
             session_id=session_id,
@@ -1126,7 +1126,7 @@ class MCodeWebAPI:
             expires_at=time.time() + max(60.0, float(auth.expires_in)),
             message="等待用户在 MiniMax 账号页完成授权",
         )
-        session.task = asyncio.create_task(self._poll_login(session))
+        session.task = asyncio.create_task(self._poll_login(session, generation))
         self._login_sessions[session_id] = session
         return {
             "session_id": session_id,
@@ -1140,9 +1140,9 @@ class MCodeWebAPI:
 
     async def _oauth_poll_payload(self) -> dict[str, Any]:
         session_id = _text(request.query.get("session_id"), 128)
-        self._prune_login_sessions()
+        await self.cancel_login_sessions(expired_only=True)
         session = self._login_sessions.get(session_id)
-        if session is None:
+        if session is None or session.status == "cancelled":
             raise BridgeError("授权会话不存在或已结束，请重新发起登录", 404)
         return {
             "session_id": session.session_id,
@@ -1153,14 +1153,7 @@ class MCodeWebAPI:
         }
 
     async def _oauth_logout_payload(self) -> dict[str, Any]:
-        plugin = self._plugin
-        token = plugin._token_store.load()
-        if token:
-            await plugin._oauth.revoke(token.refresh_token, token.region)
-            plugin._token_store.clear()
-        plugin._api_key_store.clear()
-        await plugin._sync_login_key()
-        self._cancel_login_sessions()
+        await self._plugin._logout()
         return {"ok": True}
 
     async def _handle_oauth_start(self) -> Any:
@@ -1192,17 +1185,9 @@ class MCodeWebAPI:
         if effort not in EFFORT_LEVELS:
             raise BridgeError(f"thinking_effort 必须是 {'/'.join(EFFORT_LEVELS)} 之一")
         plugin._thinking_effort = effort
-        persisted = False
-        config = getattr(plugin, "_config", None)
-        if config is not None:
-            config["thinking_effort"] = effort
-            save_async = getattr(config, "save_config_async", None)
-            save = getattr(config, "save_config", None)
-            if callable(save_async):
-                persisted = bool(await save_async())
-            elif callable(save):
-                save()
-                persisted = True
+        config = plugin._config
+        config["thinking_effort"] = effort
+        persisted = await config.save_config_async()
         return {"ok": True, "thinking_effort": effort, "persisted": persisted}
 
     async def _handle_config_effort(self) -> Any:

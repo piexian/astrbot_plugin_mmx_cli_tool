@@ -6,7 +6,8 @@ import asyncio
 import base64
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from types import EllipsisType
 from typing import Any
@@ -40,8 +41,9 @@ def _h3_image_suffix(data: bytes) -> str:
     raise ValueError("H3 返回的图片不是可识别的 JPEG、PNG 或 WebP")
 
 
-async def _matrix_disabled() -> bool:
-    return False
+def _validate_count(n: int, maximum: int) -> None:
+    if type(n) is not int or not 1 <= n <= maximum:
+        raise ImageInputError(f"n 必须为 1-{maximum} 的整数")
 
 
 class ImageAPI:
@@ -51,7 +53,7 @@ class ImageAPI:
         self,
         client: MiniMaxClient,
         matrix: MatrixAPI | None = None,
-        matrix_enabled: Callable[[], Awaitable[bool]] | None = None,
+        matrix_login: Callable[[], AbstractAsyncContextManager[bool]] | None = None,
         default_model: str = "",
         *,
         data_dir: str | None = None,
@@ -59,8 +61,7 @@ class ImageAPI:
     ) -> None:
         self._client = client
         self._matrix = matrix
-        # 异步谓词：每次生图前刷新校验 OAuth 可用性
-        self._matrix_enabled = matrix_enabled or _matrix_disabled
+        self._matrix_login = matrix_login
         # 开放平台回退默认（配置项 default_image_model）
         self._default_model = default_model
         self._data_dir = data_dir
@@ -85,7 +86,7 @@ class ImageAPI:
         subject_ref: str | None = None,
         reference_images: list[str] | EllipsisType = ...,
         seed: int | None = None,
-        _before_submit: Callable[[], None] | None = None,
+        _before_submit: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """生成图片；路由在提交请求前一次性决定，超时或部分成功不跨路由重试。"""
         if not isinstance(prompt, str) or not prompt.strip():
@@ -143,20 +144,19 @@ class ImageAPI:
             or aigc_watermark
             or not prompt_optimizer
         )
-        use_matrix = (
-            not open_only and self._matrix is not None and await self._matrix_enabled()
-        )
+        if not open_only and self._matrix is not None and self._matrix_login is not None:
+            async with self._matrix_login() as logged_in:
+                if logged_in:
+                    _validate_count(n, 9)
+                    if _before_submit is not None:
+                        _before_submit("matrix")
+                    return await self._generate_matrix(
+                        prompt, n=n, aspect_ratio=aspect_ratio, resolution=resolution
+                    )
+
         effective_model = model or self._default_model or None
-        use_h3 = not use_matrix and effective_model in _H3_MODELS
-        max_n = 10 if use_h3 else 9
-        if type(n) is not int or not 1 <= n <= max_n:
-            raise ImageInputError(f"n 必须为 1-{max_n} 的整数")
-        if use_matrix:
-            if _before_submit is not None:
-                _before_submit()
-            return await self._generate_matrix(
-                prompt, n=n, aspect_ratio=aspect_ratio, resolution=resolution
-            )
+        use_h3 = effective_model in _H3_MODELS
+        _validate_count(n, 10 if use_h3 else 9)
         if use_h3:
             if seed is not None:
                 raise ImageInputError("seed 仅 image-01 系列模型支持")
@@ -203,7 +203,7 @@ class ImageAPI:
         elif subject_reference is not None:
             subject_reference = await self._legacy_subjects(subject_reference)
         if _before_submit is not None:
-            _before_submit()
+            _before_submit("open")
         return await self._generate_open(
             prompt,
             model=model,
@@ -284,7 +284,7 @@ class ImageAPI:
         height: int | None,
         size: str | None,
         reference_images: list[str] | None,
-        before_submit: Callable[[], None] | None,
+        before_submit: Callable[[str], None] | None,
         response_format: str,
         prompt_optimizer: bool,
         aigc_watermark: bool,
@@ -319,7 +319,7 @@ class ImageAPI:
                 body, reference_images, self._data_dir, self._extra_dirs
             )
         if before_submit is not None:
-            before_submit()
+            before_submit("open")
         payload = await self._client.request_json(
             "POST",
             endpoint(self._client.base_url),

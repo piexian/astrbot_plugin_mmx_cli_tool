@@ -12,16 +12,25 @@ import time
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from copy import copy
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from anthropic import AsyncAnthropic, AuthenticationError
 from astrbot.api import logger
 from astrbot.core.provider.entities import ProviderMeta, ProviderType
+from astrbot.core.provider.register import (
+    provider_cls_map,
+    provider_registry,
+    register_provider_adapter,
+)
 from astrbot.core.provider.sources.anthropic_source import ProviderAnthropic
 
 from . import model_catalog
 from .endpoints import MATRIX_BASES
 from .errors import ErrorCategory, MiniMaxError
+
+if TYPE_CHECKING:
+    from astrbot.core.provider.entities import ProviderMetaData
 
 
 #: 供应商实例 ID（WebUI 会话/Agent 设置中按此选择）
@@ -129,12 +138,19 @@ _module_credentials_getter: Callable[[], tuple[str, str]] | None = None
 _module_region_getter: Callable[[], str] | None = None
 _module_effort_getter: Callable[[], str] = _default_effort
 _module_http_observer: Callable[..., Any] | None = None
+_adapter_metadata: ProviderMetaData | None = None
+_adapter_owner: object | None = None
 
 
 def set_http_observer(observer: Callable[..., Any] | None) -> None:
     """绑定/解绑 MiniMax Code Provider 运行时 HTTP 日志观察器。"""
     global _module_http_observer
     _module_http_observer = observer
+
+
+def clear_http_observer(observer: Callable[..., Any]) -> None:
+    if _module_http_observer == observer:
+        set_http_observer(None)
 
 # WebUI 临时实例和聊天实例共享同一份地区目录。
 _catalog_cache = model_catalog.RegionalCatalogCache(DEFAULT_MODELS)
@@ -159,18 +175,18 @@ def set_token_source(
     _module_effort_getter = effort_getter or _default_effort
 
 
-def clear_token_source() -> None:
+def clear_token_source(getter: Callable[[], str] | None = None) -> None:
     global _module_token_getter, _module_token_refresher
     global _module_models_fetcher, _catalog_cache
     global _module_credentials_getter, _module_region_getter, _module_effort_getter
-    global _module_http_observer
+    if getter is not None and _module_token_getter != getter:
+        return
     _module_token_getter = _empty_token_getter
     _module_token_refresher = None
     _module_models_fetcher = None
     _module_credentials_getter = None
     _module_region_getter = None
     _module_effort_getter = _default_effort
-    _module_http_observer = None
     _catalog_cache = model_catalog.RegionalCatalogCache(DEFAULT_MODELS)
 
 
@@ -184,22 +200,11 @@ async def fetch_available_models(
     return list(catalog.models) if catalog else []
 
 
-def register_provider_adapter_type() -> bool:
-    """把 minimax_code 类型注册进 AstrBot 适配器表（WebUI 供应商类型列表可识别）。
-
-    插件重载导致模块重复导入时幂等；注册后配置了该类型的条目在下次启动可被
-    AstrBot 原生加载（启动顺序：先加载插件、后实例化 Provider）。
-    """
-    try:
-        from astrbot.core.provider.register import (
-            provider_cls_map,
-            register_provider_adapter,
-        )
-    except ImportError:
-        return False
-    if PROVIDER_TYPE in provider_cls_map:
-        return True
-    try:
+def register_provider_adapter_type(owner: object | None = None) -> None:
+    """注册 minimax_code；同一个适配器类可由新插件实例接管。"""
+    global _adapter_metadata, _adapter_owner
+    meta = provider_cls_map.get(PROVIDER_TYPE)
+    if meta is None:
         register_provider_adapter(
             PROVIDER_TYPE,
             "MiniMax Code 官方通道（OAuth 登录，消耗订阅额度与签到积分）",
@@ -216,22 +221,38 @@ def register_provider_adapter_type() -> bool:
             },
             provider_display_name="MiniMax Code",
         )(MiniMaxCodeProvider)
-    except Exception:
+        meta = provider_cls_map[PROVIDER_TYPE]
+    elif meta.cls_type is not MiniMaxCodeProvider:
+        raise ValueError(f"供应商类型 {PROVIDER_TYPE} 已由其他适配器注册：{meta.cls_type}")
+
+    if owner is not None or meta is not _adapter_metadata:
+        _adapter_metadata, _adapter_owner = meta, owner
+
+
+def owns_provider_adapter_type(owner: object) -> bool:
+    meta = provider_cls_map.get(PROVIDER_TYPE)
+    return (
+        _adapter_owner is owner
+        and meta is not None
+        and meta is _adapter_metadata
+        and meta.cls_type is MiniMaxCodeProvider
+    )
+
+
+def unregister_provider_adapter_type(owner: object | None = None) -> bool:
+    """只移除本次取得的注册对象，保留宿主表里的替代项。"""
+    global _adapter_metadata, _adapter_owner
+    meta = _adapter_metadata
+    if meta is None or _adapter_owner is not owner:
         return False
-    return True
-
-
-def unregister_provider_adapter_type() -> None:
-    """插件卸载时移除类型注册，避免残留失效类引用。"""
-    try:
-        from astrbot.core.provider.register import provider_cls_map, provider_registry
-
-        provider_cls_map.pop(PROVIDER_TYPE, None)
-        provider_registry[:] = [
-            m for m in provider_registry if getattr(m, "type", None) != PROVIDER_TYPE
-        ]
-    except ImportError:
-        pass
+    _adapter_metadata = _adapter_owner = None
+    if meta.cls_type is not MiniMaxCodeProvider:
+        return False
+    current = provider_cls_map.get(PROVIDER_TYPE) is meta
+    if current:
+        del provider_cls_map[PROVIDER_TYPE]
+    provider_registry[:] = [item for item in provider_registry if item is not meta]
+    return current
 
 
 class MiniMaxCodeProvider(ProviderAnthropic):
@@ -282,10 +303,6 @@ class MiniMaxCodeProvider(ProviderAnthropic):
         self._region_getter = region_getter or _module_region
         self._auth_refresher = auth_refresher
         self._effort_getter = effort_getter or _module_effort
-        # 与 AstrBot 基类一致（桩环境下基类不赋值）；显式配置时请求准备不改写
-        self.thinking_config = provider_config.get("anth_thinking_config", {})
-
-        from anthropic import AsyncAnthropic
 
         http_client = self._create_http_client(provider_config)
         if http_client is None:
@@ -320,7 +337,7 @@ class MiniMaxCodeProvider(ProviderAnthropic):
     # ---- 元数据与密钥 ----
 
     def meta(self) -> ProviderMeta:
-        """直构 ProviderMeta，避免查 provider_cls_map（插件类型未注册进适配器表）。"""
+        """返回当前实例的供应商 ID、模型和类型。"""
         return ProviderMeta(
             id=str(self.provider_config.get("id", PROVIDER_ID)),
             model=self.get_model(),
@@ -663,8 +680,4 @@ class MiniMaxCodeProvider(ProviderAnthropic):
 
 def _is_auth_error(exc: BaseException) -> bool:
     """识别 anthropic SDK 的 401 AuthenticationError（含其子类）。"""
-    try:
-        from anthropic import AuthenticationError
-    except ImportError:  # pragma: no cover - AstrBot 运行时必装 anthropic
-        return False
     return isinstance(exc, AuthenticationError)

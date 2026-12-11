@@ -18,7 +18,7 @@
    - **自己填写 API Key**：到 [MiniMax Token Plan（国内站）](https://platform.minimaxi.com/user-center/payment/token-plan) 获取 Key，填进插件配置的 `api_key`。同时把 `region` 选成 Key 所属的网站：`cn` 是国内站，`global` 是国际站。
 3. **试一试**：发送 `/mmx image 一只戴帽子的猫`，稍等片刻就能收到图片。
 
-运行要求：AstrBot 4.26.0 及以上（「MCode 工作台」需要；更低版本只能用聊天指令和 AI 工具），Python 依赖 httpx 0.27.0 及以上。
+运行要求：AstrBot 4.30.4 及以上，Python 3.12 及以上。
 
 ## 需要准备什么
 
@@ -41,13 +41,14 @@
 
 ## 功能一览
 
-AI 在对话中可以自动调用下面 17 个工具。
+AI 在对话中可以自动调用下面 18 个工具。
 
 | 工具 | 作用 | 使用条件 |
 |------|------|------|
-| `mmx_generate_image` | 按文字描述画图，支持比例、角色参考等；图片先存到本地再发送 | 所有人 |
-| `mmx_generate_video` | 按文字描述（可加首尾帧）生成视频，等生成完再存到本地发送 | 所有人 |
-| `mmx_video_task_get` | 查询视频任务的进度 | 所有人 |
+| `mmx_generate_image` | 后台按文字描述画图，支持比例、角色参考等；图片先存到本地再发送 | 所有人 |
+| `mmx_generate_video` | 默认在后台生成并下载视频；`noWait=true` 只提交并返回 MiniMax 任务 ID 和模型 | 所有人 |
+| `mmx_video_task_get` | 查询一次 MiniMax 视频任务进度 | 所有人 |
+| `mmx_video_task_wait` | 在后台等待已提交的 MiniMax 视频并下载，不重新生成 | 所有人 |
 | `mmx_video_download` | 用 V1 文件 ID 或 H3 视频直链下载到本地 | 所有人 |
 | `mmx_file_upload` | 把插件数据目录或 AstrBot 临时目录里的文件传到 MiniMax 存储 | 仅管理员 |
 | `mmx_file_list` | 列出已传到 MiniMax 存储的文件 | 仅管理员 |
@@ -60,10 +61,12 @@ AI 在对话中可以自动调用下面 17 个工具。
 | `mmx_check_quota` | 查询 API 剩余额度 | 所有人 |
 | `mmx_search_images` | 搜图：找真实的网络图片并存到本地 | 建议登录¹ |
 | `mmx_image_reverse_search` | 以图搜图：找图片出处和相似网页，返回前 3 条 | 建议登录¹ |
-| `mmx_generate_music` | 生成音乐，可带歌词，格式 mp3 或 wav | 建议登录¹ |
-| `mmx_generate_sound_effect` | 生成音效 | 建议登录¹ |
+| `mmx_generate_music` | 在后台生成音乐，可带歌词，格式 mp3 或 wav | 建议登录¹ |
+| `mmx_generate_sound_effect` | 在后台生成音效 | 建议登录¹ |
 
 ¹ 这四项优先使用你 `/mmx login` 登录的账号；没登录时会改用 API Key，但服务器不接受时会提示你先登录。
+
+聊天中的后台工具会先返回 AstrBot 任务编号，完成后由宿主唤醒原会话，AI 可按需发送本地文件。查视频或继续等待时，请传 MiniMax 返回的 `task_id`，不要传 AstrBot 的任务编号。停止本地等待不会撤回已提交的远端生成。
 
 ## 指令用法
 
@@ -81,7 +84,7 @@ H3 编辑按 `--reference-image` 的顺序读取 1–16 张图。请指定 H3 �
 
 ### 视频
 
-生成视频。生成需要一些时间，默认会等做完再发送；加 `--no-wait` 则提交后马上返回任务编号。想用一张图当起始画面，加 `--first-frame` 并在消息里附带或引用图片。
+`/mmx video` 默认转入后台，视频或错误会直接发回原会话，不唤醒 AI。加 `--no-wait` 或 `--async` 只提交并返回 MiniMax 任务编号和模型。要用消息中的图片作首帧，可加 `--first-frame` 并附带或引用图片。
 
 ```
 /mmx video 海边日落，海浪轻轻拍打
@@ -123,7 +126,7 @@ H3 编辑按 `--reference-image` 的顺序读取 1–16 张图。请指定 H3 �
 /mmx sfx 雨天打雷的声音
 ```
 
-生成可能要几分钟。格式只支持 `mp3` 和 `wav`（音效固定为 mp3）。建议先登录。
+`/mmx music` 会先确认，再在后台生成音乐，把音频或错误直接发回原会话。音乐支持 `mp3` 和 `wav`，音效固定为 `mp3`。建议先登录。
 
 ### 账号与签到
 
@@ -227,7 +230,7 @@ H3 编辑按 `--reference-image` 的顺序读取 1–16 张图。请指定 H3 �
 ## 安全说明
 
 - 文件相关的指令和工具（上传、列表、删除）只有管理员能用。
-- 本插件只会读写两个地方：插件自己的数据目录（`data/plugin_data/astrbot_plugin_mmx_cli_tool/`）和 AstrBot 临时目录，不会读取服务器上的其他文件。
+- 插件数据仍保存在 `data/plugin_data/astrbot_plugin_mmx_cli_tool/`，生成的媒体默认放在 AstrBot 临时目录。目录不可用时会报错，不会改用系统临时目录。
 - AstrBot 临时目录是所有插件共用的，除了聊天图片，还可能有其他插件的临时文件。打开 `allow_astrbot_temp_dir` 更方便（生成的图片可以直接再拿来用），关闭则更安全，但生成结果就不能再当输入了。
 - 日志里的 API Key 会被隐藏，只显示前 4 位和后 4 位。
 - 更多技术细节（完整安全规则与内部机制）见 [docs/development.md](docs/development.md)。
@@ -245,7 +248,7 @@ astrbot_plugin_mmx_cli_tool/
 │   ├── commands.md             # 完整指令与参数说明
 │   ├── development.md          # 技术细节
 │   ├── images/                 # 文档截图
-│   └── plugin-api.md           # 插件协作 SDK 文档
+│   └── plugin-api.md           # 原生服务文档
 ├── .astrbot-plugin/i18n/
 │   └── zh-CN.json              # 中文翻译
 ├── mmx/                        # 核心逻辑
@@ -278,7 +281,7 @@ astrbot_plugin_mmx_cli_tool/
 │   ├── llm_provider.py         # MiniMax Code 对话供应商
 │   ├── canvas_store.py         # 工作台画布存储
 │   ├── web_api.py              # 工作台后端接口
-│   └── plugin_service.py       # 插件协作 SDK 入口
+│   └── plugin_service.py       # 原生服务实现
 ├── tools/                      # 给 AI 调用的工具
 │   ├── image_tools.py          # 图片生成
 │   ├── video_tools.py          # 视频生成
@@ -299,23 +302,20 @@ astrbot_plugin_mmx_cli_tool/
 └── views/mcode_dashboard/      # 工作台前端构建产物
 ```
 
-## 插件协作 SDK v1
+## 插件间调用
 
-通过 `context.get_registered_star("astrbot_plugin_mmx_cli_tool")` 原生发现，在确认注册、启用、实例和接口存在后调用 `meta.star_cls.get_service(api_version=1)`。同次加载返回同一门面，支持本地状态/能力快照、图片/视频/语音/转写/搜索/视觉/文件/额度。
+其他插件可以通过 AstrBot 原生服务调用 MiniMax，无需导入本插件：
 
 ```python
-service = meta.star_cls.get_service(api_version=1)
-await service.wait_ready(timeout=5)  # 不在消费者 initialize 中阻塞等待其他插件
-image = await service.generate_image("a cute cat", aspect_ratio="1:1")
+service = await context.service.require("piexian/astrbot_plugin_mmx_cli_tool", "minimax")
+status = await service.get_status()
 ```
 
-SDK 返回结构化结果，不发送聊天消息、不唤醒 Agent。视频等待超时不取消、不重提生成。卸载后旧门面永久关闭；本地取消不代表远端取消或退款。路径仍受现有目录和符号链接约束，不开放 trusted-local 开关。
-
-完整发现检查、真实签名、结果与错误边界见 [docs/plugin-api.md](docs/plugin-api.md)。
+服务的 21 个异步方法只返回数据，不发送聊天消息。卸载后旧句柄失效。签名、凭据要求和重载用法见[插件服务文档](docs/plugin-api.md)。
 
 ## 开发验证
 
-安装 `requirements.txt` 后运行 `python -m unittest discover -s tests -v`。测试使用 Mock HTTP 和 AstrBot 桩，不需要 API Key，也不替代真实服务及 AstrBot 加载验证。安装 AstrBot 的开发环境可另运行 `python -m unittest discover -s tests -p native_discovery.py -v`，检查真实 Main/Context 原生发现和生命周期；该入口不加入仅依赖 httpx 的离线 CI。
+运行 `python -B -m unittest discover -s tests` 可检查离线业务。CI 运行离线测试，另用正式版 AstrBot 分三个独立进程检查原生服务、LLM 请求体和后台工具权限。各项检查都不需要账号，命令见[开发文档](docs/development.md#12-测试)。
 
 ## 更新日志
 
