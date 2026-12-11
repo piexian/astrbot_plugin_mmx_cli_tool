@@ -7,14 +7,13 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from astrbot.api import FunctionTool, logger
-from astrbot.core.agent.run_context import ContextWrapper
+from astrbot.api import logger
 from astrbot.core.agent.tool import ToolExecResult
-from astrbot.core.astr_agent_context import AstrAgentContext
 
 from ..mmx.apis.video import VideoAPI
 from ..mmx.utils import resolve_image
 from ..mmx.video_business import VideoInputError, validate_reference_media
+from .background import BackgroundMediaTool, MediaOperation
 from .schema import array_param, boolean_param, integer_param, object_parameters, string_param
 from .result import tool_result
 
@@ -29,7 +28,7 @@ def _hint_json(error: str, hint: str, example: dict | None = None) -> str:
 
 
 @dataclass
-class GenerateVideoTool(FunctionTool):
+class GenerateVideoTool(BackgroundMediaTool):
     """LLM 工具：调用 MiniMax 视频生成 API。
 
     支持 T2V、I2V、SEF（首尾帧插值）、S2V（角色一致性）四种模式。
@@ -43,11 +42,15 @@ class GenerateVideoTool(FunctionTool):
         data_dir: str = ".",
         cache_dir: str | None = None,
         extra_allowed_dirs: list[str] | None = None,
+        *,
+        operation: MediaOperation,
     ):
         super().__init__(
+            operation=operation,
             name="mmx_generate_video",
             description=(
                 "Generate a video using MiniMax AI.\n"
+                "In chat, generation and download run in the background by default. Do not resubmit after acknowledgment.\n"
                 "Modes:\n"
                 "  T2V: text prompt only\n"
                 "  I2V: firstFrame image\n"
@@ -120,9 +123,7 @@ class GenerateVideoTool(FunctionTool):
             value, data_dir=self._data_dir, extra_allowed_dirs=self._extra_allowed_dirs
         )
 
-    async def call(
-        self, context: ContextWrapper[AstrAgentContext], **kwargs
-    ) -> ToolExecResult:
+    async def _run(self, **kwargs) -> ToolExecResult:
         prompt = kwargs.get("prompt", "")
         if not prompt:
             return tool_result(
@@ -139,6 +140,8 @@ class GenerateVideoTool(FunctionTool):
         model = kwargs.get("model")
         callback_url = kwargs.get("callbackUrl")
         no_wait = kwargs.get("noWait", False)
+        if not isinstance(no_wait, bool):
+            return tool_result(_hint_json("noWait 必须为布尔值", "只提交时传 true，否则省略或传 false"))
         poll_interval = kwargs.get("pollInterval") or self._poll_interval
 
         try:
@@ -210,8 +213,8 @@ async def wait_video_result(
 ) -> ToolExecResult:
     """等待已提交的视频并下载到临时目录。"""
     try:
-        final = await api.wait_for_completion(
-            task_id, poll_interval=poll_interval, timeout=timeout, model=model
+        final, saved = await wait_and_download_video(
+            api, task_id, model=model, poll_interval=poll_interval, timeout=timeout, cache_dir=cache_dir,
         )
     except TimeoutError:
         return tool_result(json.dumps({
@@ -231,12 +234,6 @@ async def wait_video_result(
         "file_id": file_id,
         "video_url": video_url,
     }
-    out_path = Path(cache_dir) / f"mmx_video_{uuid.uuid4().hex}.mp4"
-    try:
-        saved = await api.download(file_id, str(out_path), video_url=video_url or None)
-    except Exception as e:
-        logger.warning(f"[mmx] 视频下载到本地失败，仅返回远程信息: {e}")
-        saved = None
     if saved:
         resp["file_path"] = saved
         resp["hint"] = (
@@ -248,3 +245,21 @@ async def wait_video_result(
     else:
         resp["hint"] = "使用 mmx_video_download 工具下载视频文件"
     return tool_result(json.dumps(resp, ensure_ascii=False))
+
+
+async def wait_and_download_video(
+    api: VideoAPI, task_id: str, *, model: str | None, poll_interval: int, timeout: int, cache_dir: str,
+) -> tuple[dict, str | None]:
+    """按提交时的模型等待并下载视频，下载失败时保留远端结果。"""
+    final = await api.wait_for_completion(task_id, poll_interval=poll_interval, timeout=timeout, model=model)
+    file_id = final.get("file_id", "")
+    video_url = final.get("video_url")
+    if not file_id and not video_url:
+        return final, None
+    out_path = Path(cache_dir) / f"mmx_video_{uuid.uuid4().hex}.mp4"
+    try:
+        saved = await api.download(file_id, str(out_path), video_url=video_url or None)
+    except Exception as exc:
+        logger.warning(f"[mmx] 视频下载到本地失败，仅返回远程信息: {exc}")
+        saved = None
+    return final, saved

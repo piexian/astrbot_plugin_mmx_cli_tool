@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib
 import logging
 import sys
@@ -131,6 +132,22 @@ class Event:
 
     def image_result(self, url):
         return url
+
+
+class MediaCommandEvent(Event):
+    def __init__(self, text):
+        super().__init__(text)
+        self.unified_msg_origin = f"fixture:FriendMessage:{text}"
+        self.platform_meta = SimpleNamespace(support_proactive_message=False)
+        self.stop_signal = asyncio.Event()
+        self.background_task = None
+        self.sent = []
+
+    def get_platform_name(self):
+        return "fixture"
+
+    async def send(self, message):
+        self.sent.append(message)
 
 
 def decorator(*args, **kwargs):
@@ -503,6 +520,7 @@ def plugin_modules(root: Path):
         "astrbot.api.web",
         "astrbot.core.message.components", "astrbot.core.utils", "astrbot.core.utils.astrbot_path",
         "astrbot.core.utils.io", "astrbot.core.utils.quoted_message_parser",
+        "astrbot.core.utils.active_event_registry",
     )
     modules = {name: ModuleType(name) for name in names}
     api = modules["astrbot.api"]
@@ -520,6 +538,11 @@ def plugin_modules(root: Path):
 
     api.star.StarTools = SimpleNamespace(get_data_dir=get_data_dir)
     modules["astrbot.api.event"].AstrMessageEvent = Event
+    modules["astrbot.api.event"].MessageChain = object
+    modules["astrbot.core.utils.active_event_registry"].active_event_registry = SimpleNamespace(
+        get_background_stop_signal=lambda event: event.stop_signal,
+        register_background_task=lambda event, task: setattr(event, "background_task", task),
+    )
     modules["astrbot.api.event"].filter = SimpleNamespace(
         command_group=command_group, permission_type=decorator,
         on_using_llm_tool=decorator,

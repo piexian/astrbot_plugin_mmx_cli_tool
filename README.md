@@ -46,7 +46,7 @@ AI 在对话中可以自动调用下面 18 个工具。
 | 工具 | 作用 | 使用条件 |
 |------|------|------|
 | `mmx_generate_image` | 后台按文字描述画图，支持比例、角色参考等；图片先存到本地再发送 | 所有人 |
-| `mmx_generate_video` | 默认等视频生成完再下载；`noWait=true` 只提交并返回 MiniMax 任务 ID | 所有人 |
+| `mmx_generate_video` | 默认在后台生成并下载视频；`noWait=true` 只提交并返回 MiniMax 任务 ID 和模型 | 所有人 |
 | `mmx_video_task_get` | 查询一次 MiniMax 视频任务进度 | 所有人 |
 | `mmx_video_task_wait` | 在后台等待已提交的 MiniMax 视频并下载，不重新生成 | 所有人 |
 | `mmx_video_download` | 用 V1 文件 ID 或 H3 视频直链下载到本地 | 所有人 |
@@ -84,7 +84,7 @@ H3 编辑按 `--reference-image` 的顺序读取 1–16 张图。请指定 H3 �
 
 ### 视频
 
-生成视频。生成需要一些时间，默认会等做完再发送；加 `--no-wait` 则提交后马上返回任务编号。想用一张图当起始画面，加 `--first-frame` 并在消息里附带或引用图片。
+`/mmx video` 默认转入后台，视频或错误会直接发回原会话，不唤醒 AI。加 `--no-wait` 或 `--async` 只提交并返回 MiniMax 任务编号和模型。要用消息中的图片作首帧，可加 `--first-frame` 并附带或引用图片。
 
 ```
 /mmx video 海边日落，海浪轻轻拍打
@@ -126,7 +126,7 @@ H3 编辑按 `--reference-image` 的顺序读取 1–16 张图。请指定 H3 �
 /mmx sfx 雨天打雷的声音
 ```
 
-生成可能要几分钟。格式只支持 `mp3` 和 `wav`（音效固定为 mp3）。建议先登录。
+`/mmx music` 会先确认，再在后台生成音乐，把音频或错误直接发回原会话。音乐支持 `mp3` 和 `wav`，音效固定为 `mp3`。建议先登录。
 
 ### 账号与签到
 

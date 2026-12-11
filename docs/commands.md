@@ -118,7 +118,7 @@
 - 直接指令不能指定保存位置：图片的 `--out`、`--out-dir`、`--out-prefix`，语音合成的 `--text-file`、`--out`、`--stream`，视频的 `--download`，写了都会被拒绝并给出原因（插件会自动保存并发送结果，不需要这些参数）。
 - 唯一能写文件的参数是 `/mmx speech transcribe --out`：只能写到插件数据目录里，写法是相对路径，不允许绝对路径、带冒号的路径（包括网址和 Windows 盘符）、含 `..` 的路径，也不能是目录；中间的文件夹会自动创建。
 
-AI 调用生图、音乐、音效或视频等待工具时，AstrBot 可以在后台运行并在完成后唤醒原会话。若调用方设置 `send_to_user=False`，结果会直接返回给调用方。`/mmx` 指令、工作台和插件间服务调用都不会触发这种唤醒。
+AI 调用生图、音乐、音效、视频生成或视频等待工具时，AstrBot 默认在后台执行，完成后唤醒原会话。`send_to_user=False` 时，工具结果直接返回调用方。直接指令 `/mmx music` 和 `/mmx video` 在后台完成后自行回送，不唤醒 AI；工作台和插件间服务的结果仍归调用方。
 
 ## 指令速查表
 
@@ -278,7 +278,7 @@ H3 编辑的整个 JSON 请求体上限为 64 MiB，本地图片和 data URI 都
 
 **用法**：`/mmx video <描述> [参数]`
 
-按文字描述生成视频。视频生成要等一会儿，默认等做完再发送；加 `--no-wait` 则提交后马上返回任务编号。
+默认先确认，再在后台生成视频，完成或出错后直接发回原会话。加 `--no-wait` 或 `--async` 时只提交，当前指令返回 MiniMax 任务编号和模型，不再等待或回送。
 
 用哪种方式生成，由你写的参数决定：
 
@@ -300,7 +300,7 @@ H3 编辑的整个 JSON 请求体上限为 64 MiB，本地图片和 data URI 都
 | `--subject-image` | `--subjectImage` | 可省略值：图片链接、文件路径 | 不用 | 角色参考图，让人物保持一致。不写值则使用消息里的图片；不能和首尾帧一起用 |
 | `--callback-url` | `--callbackUrl` | 网址（URL） | 不用 | 视频完成后的回调地址 |
 | `--no-wait` | `--async` | 开关 | 关闭 | 提交后马上返回任务编号 `task_id`，不等待完成 |
-| `--poll-interval` | `--pollInterval` | 整数（秒） | 配置项 `video_poll_interval`（默认 `5`） | 等待期间每隔几秒查一次进度 |
+| `--poll-interval` | `--pollInterval` | 正整数（秒） | 配置项 `video_poll_interval`（默认 `5`） | 等待期间每隔几秒查一次进度 |
 | `--duration` | — | 整数秒 | `5` | 仅限 H3；Max 系列 5–15 秒，其他 4–15 秒 |
 | `--resolution` | — | 见下表 | 普通 H3 为 `2K`，其他为 `768P` | 仅限 H3 |
 | `--ratio` | — | `adaptive`、`21:9`、`16:9`、`4:3`、`1:1`、`3:4`、`9:16` | 纯文字 `16:9`；帧输入 `adaptive` | 仅限 H3；纯文字不能用 `adaptive`，首帧或尾帧会按输入图片自动定比例 |
@@ -340,9 +340,9 @@ H3 视频模型以当前开放平台的区域为准。表中后缀接在 `MiniMa
 - 多模态参考默认使用 `adaptive`，但 Lite 和 NC 必须用具体比例，省略时插件发送 `16:9`。这两个模型使用首帧或尾帧时仍按 `adaptive` 处理。
 - 当前区域不支持的 H3 模型、分辨率或时长会在提交前报错，不会改走 V1。
 - 等待时间上限是配置项 `video_timeout`（默认 `600` 秒）。超时只是不再等，视频仍在 MiniMax 后台生成，机器人会告诉你任务编号 `task_id`，并提示前往 MiniMax 控制台查看。
-- `mmx_generate_video` 默认在当前调用内等待并下载，`noWait=true` 只返回 MiniMax 的 `task_id` 和 `model`。把这个远端 ID 作为 `taskId` 传给 `mmx_video_task_get` 可查一次进度，传给 `mmx_video_task_wait` 则会等待并下载，不会再次提交。不要传 AstrBot 的后台任务编号。
+- `mmx_generate_video` 在聊天中默认先返回 AstrBot 后台任务编号，再按提交时的模型等待并下载。只有布尔值 `noWait=true` 才在当前调用中只提交并返回 MiniMax 的 `task_id` 和 `model`。`noWait` 传字符串或数字会报参数错误，不提交视频。把这个远端 ID 作为 `taskId` 传给 `mmx_video_task_get` 可查一次进度，传给 `mmx_video_task_wait` 则会等待并下载，不会再次提交。不要传 AstrBot 的后台任务编号。
 - 查询和等待都可以传生成结果中的 `model`：省略时用普通默认模型，显式 `""` 则走 V1。等待工具的 `pollInterval` 是正整数秒，省略时用 `video_poll_interval`。取消本地等待不会取消 MiniMax 远端任务。
-- 插件先把视频下载到 AstrBot 临时目录再发送。H3 直接下载查询返回的 `video_url`，下载失败时改发直链；V1 用 `file_id` 下载。
+- 插件先把视频下载到 AstrBot 临时目录再发送；WebChat 收到 MP4 文件附件，其他平台收到视频组件。H3 直接下载查询返回的 `video_url`，下载失败时改发直链；V1 用 `file_id` 下载。
 
 **对应 LLM 工具**：`mmx_generate_video`、`mmx_video_task_get`、`mmx_video_task_wait`、`mmx_video_download`。生成工具参数为 `prompt`、`model`、`firstFrame`、`lastFrame`、`subjectImage`、`callbackUrl`、`noWait`、`pollInterval`、`duration`、`resolution`、`ratio`。H3 还接受 `referenceImages`（最多 9 张）、`referenceVideos`（最多 3 个）、`referenceAudios`（最多 3 个，需配合参考图或视频）。工具的图片参数必须写值，不会自动取消息里的图片。
 
@@ -441,7 +441,7 @@ H3 视频模型以当前开放平台的区域为准。表中后缀接在 `MiniMa
 
 **用法**：`/mmx music <提示词> [--lyrics <歌词>] [--format <mp3 或 wav>]`
 
-按文字描述生成音乐，作为语音消息发送，可以附带歌词。生成可能要几分钟，开始时机器人会先回复「音乐生成中」。建议先登录。
+指令先确认后台生成，完成后将音乐作为语音消息发回原会话；上游报错也发回这里，不经过 AI。可以附带歌词，建议先登录。
 
 **参数**
 

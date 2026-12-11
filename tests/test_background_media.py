@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from support import Event, WebApiContext, plugin_modules
+from support import Event, MediaCommandEvent, WebApiContext, plugin_modules
 
 
 class BackgroundMediaTests(unittest.IsolatedAsyncioTestCase):
@@ -32,6 +32,7 @@ class BackgroundMediaTests(unittest.IsolatedAsyncioTestCase):
             "mmx_generate_image": {"prompt": "image"},
             "mmx_generate_music": {"prompt": "music"},
             "mmx_generate_sound_effect": {"prompt": "sound"},
+            "mmx_generate_video": {"prompt": "video"},
             "mmx_video_task_wait": {"taskId": "remote"},
         }
         entered = {name: asyncio.Event() for name in calls}
@@ -53,6 +54,7 @@ class BackgroundMediaTests(unittest.IsolatedAsyncioTestCase):
         )
         plugin._matrix_media.download_to_file = partial(hold, "mmx_generate_music")
         plugin._matrix.batch_text_to_audio = partial(hold, "mmx_generate_sound_effect")
+        plugin._video.generate = partial(hold, "mmx_generate_video")
         plugin._video.wait_for_completion = partial(hold, "mmx_video_task_wait")
         context = object()
         active = [
@@ -225,7 +227,12 @@ class BackgroundMediaTests(unittest.IsolatedAsyncioTestCase):
         async def generate(kind, label, command):
             if command:
                 method = getattr(plugin, f"mmx_{kind}")
-                replies = [r async for r in method(Event(f"mmx {kind} {label}"))]
+                event = MediaCommandEvent(f"mmx {kind} {label}")
+                replies = [r async for r in method(event)]
+                if kind == "music":
+                    self.assertEqual(1, len(replies))
+                    await event.background_task
+                    replies = event.sent
                 return Path(replies[-1][0].file)
             name = {
                 "music": "mmx_generate_music",

@@ -12,18 +12,19 @@ import json
 import re
 import time as _time
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from functools import partial
 from pathlib import Path
 
 import httpx
 
 from astrbot.api import AstrBotConfig, FunctionTool, logger, star
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.core.message import components as Comp
 from astrbot.core.message.components import Record, Video
 from astrbot.core.resource_settings import tool_ref
+from astrbot.core.utils.active_event_registry import active_event_registry
 
 from astrbot.api.util import SessionController, session_waiter
 from .mmx import MiniMaxClient
@@ -62,6 +63,8 @@ from .mmx.web_api import EFFORT_LEVELS, MCodeWebAPI
 from .mmx.vision_input import extract_image_input, extract_image_inputs
 from .mmx.direct_command_args import (
     DirectCommandError,
+    MusicCommandArgs,
+    VideoCommandArgs,
     parse_file_command,
     parse_image_command,
     parse_image_search_command,
@@ -109,6 +112,7 @@ from .tools import (
 )
 from .tools.image_reverse_tools import format_reverse_results
 from .tools.image_search_tools import search_and_download
+from .tools.video_tools import wait_and_download_video
 
 
 #: 刷新令牌被服务端明确拒绝的错误码（仅这些才清除本地登录态）
@@ -220,6 +224,14 @@ def _command_tail(event: AstrMessageEvent, fallback: str = "") -> str:
 @filter.command_group("mmx")
 def mmx_group() -> None:
     """MiniMax 多模态工具指令组"""
+
+
+class _WebChatMusicRecord(Record):
+    file: str
+
+    async def convert_to_file_path(self) -> str:
+        """让 WebChat 历史直接保存已下载的 MP3 或 WAV，无需转码。"""
+        return self.file
 
 
 class Main(star.Star):
@@ -384,6 +396,7 @@ class Main(star.Star):
                 data_dir=_data_dir,
                 cache_dir=_cache_dir,
                 extra_allowed_dirs=_extra_dirs,
+                operation=media_operation,
             ),
             QueryVideoTaskTool(self._video),
             WaitVideoTaskTool(
@@ -420,11 +433,14 @@ class Main(star.Star):
     ) -> None:
         """按资源归属为宿主选中的权限包装补回后台标志。"""
         original = self._background_tools.get(tool.name)
-        if original is None:
+        if original is None or tool is original:
             return
         ref = tool_ref(tool)
         if ref.source == "plugin" and ref.name == tool.name and ref == tool_ref(original):
-            tool.is_background_task = True
+            # 同一事件按序复用权限包装，每次都按本次参数设置模式。
+            tool.is_background_task = not (
+                isinstance(original, GenerateVideoTool) and (tool_args or {}).get("noWait") is True
+            )
 
     async def initialize(self) -> None:
         self._service._check_closed()
@@ -1397,6 +1413,44 @@ class Main(star.Star):
             return
         yield event.plain_result(format_reverse_results(items))
 
+    def _start_media_command(
+        self, event: AstrMessageEvent, results: AsyncGenerator[MessageChain, None],
+    ) -> bool:
+        """登记直接指令的后台任务，向发起会话回送结果。"""
+        stop = active_event_registry.get_background_stop_signal(event)
+        if stop.is_set():
+            return False
+        umo = event.unified_msg_origin
+
+        async def deliver() -> None:
+            try:
+                with self._service._media_operation():
+                    if stop.is_set():
+                        return
+                    async with aclosing(results):
+                        message = await anext(results)
+                    self._service._check_closed()
+                    if not stop.is_set():
+                        await self._send_media_result(event, umo, message)
+            except Exception:
+                logger.exception("[mmx] 无法向 %s 回送媒体指令结果", umo)
+
+        with self._service._media_operation():
+            task = asyncio.create_task(deliver())
+            active_event_registry.register_background_task(event, task)
+        return True
+
+    async def _send_media_result(
+        self, event: AstrMessageEvent, umo: str, message: MessageChain,
+    ) -> None:
+        if event.platform_meta.support_proactive_message:
+            try:
+                if await self.context.send_message(umo, message):
+                    return
+            except NotImplementedError:
+                pass
+        await event.send(message)
+
     @mmx_group.command("music")
     async def mmx_music(self, event: AstrMessageEvent, *, prompt: str = ""):
         """AI 音乐生成。用法: /mmx music <提示词> [--lyrics 歌词] [--format mp3]"""
@@ -1411,7 +1465,10 @@ class Main(star.Star):
         except DirectCommandError as e:
             yield event.plain_result(str(e))
             return
-        yield event.plain_result("🎵 音乐生成中（可能需要几分钟）...")
+        if self._start_media_command(event, self._music_results(event, args)):
+            yield event.plain_result("音乐已转入后台生成，完成后会发到本会话。")
+
+    async def _music_results(self, event: AstrMessageEvent, args: MusicCommandArgs):
         try:
             item = await self._matrix.batch_text_to_music(
                 args.prompt, args.lyrics, args.audio_format
@@ -1424,7 +1481,8 @@ class Main(star.Star):
             yield event.plain_result(f"音乐生成失败: {e}")
             return
         async for result in self._deliver_audio(
-            event, item, f"mmx_music_{uuid.uuid4().hex}.{args.audio_format}"
+            event, item, f"mmx_music_{uuid.uuid4().hex}.{args.audio_format}",
+            record_type=_WebChatMusicRecord if event.get_platform_name() == "webchat" else Record,
         ):
             yield result
 
@@ -1450,7 +1508,9 @@ class Main(star.Star):
         ):
             yield result
 
-    async def _deliver_audio(self, event: AstrMessageEvent, item: dict, filename: str):
+    async def _deliver_audio(
+        self, event: AstrMessageEvent, item: dict, filename: str, *, record_type: type[Record] = Record,
+    ):
         """下载生成音频到临时目录并以语音组件发送，失败回退链接。"""
         output_url = str(item.get("output_url") or "")
         if not output_url:
@@ -1465,7 +1525,7 @@ class Main(star.Star):
             logger.warning(f"[mmx] 音频下载失败: {e}")
             yield event.plain_result(f"音频下载失败，可直接访问：\n{output_url}")
             return
-        yield event.chain_result([Record(file=str(path))])
+        yield event.chain_result([record_type(file=str(path))])
 
     async def _handle_speech_transcribe(self, event: AstrMessageEvent, raw_args: str):
         try:
@@ -1733,11 +1793,6 @@ class Main(star.Star):
         except DirectCommandError as e:
             yield event.plain_result(str(e))
             return
-        if not raw_args:
-            yield event.plain_result(
-                "用法: /mmx video <描述> [--first-frame <图片>] [--no-wait]"
-            )
-            return
         try:
             first_frame_ref = args.first_frame
             last_frame_ref = args.last_frame
@@ -1797,9 +1852,18 @@ class Main(star.Star):
                     "--subject-image 不能与 --first-frame/--last-frame 同时使用"
                 )
                 return
-            selected_model, _ = self._video.resolve_generation_model(
+            selected_model, h3 = self._video.resolve_generation_model(
                 args.model, first_frame_ref, last_frame_ref, subject_image_ref
             )
+            if not args.no_wait and args.poll_interval is not None and args.poll_interval <= 0:
+                raise DirectCommandError("--poll-interval 必须为正整数秒")
+            if h3:
+                h3.parameters(
+                    selected_model, duration=args.duration, resolution=args.resolution, ratio=args.ratio,
+                    has_frame=bool(first_frame_ref or last_frame_ref), has_reference=False,
+                )
+            elif any(value is not None for value in (args.duration, args.resolution, args.ratio)):
+                raise DirectCommandError("duration、resolution 和 ratio 仅支持 H3 视频模型")
             first_frame = (
                 await resolve_image(
                     first_frame_ref,
@@ -1841,6 +1905,24 @@ class Main(star.Star):
                 if subject_image_ref
                 else None
             )
+        except Exception as e:
+            yield event.plain_result(f"视频生成失败: {e}")
+            return
+
+        results = self._video_results(event, args, selected_model, first_frame, last_frame, subject_reference)
+        if args.no_wait:
+            with self._service._media_operation():
+                async with aclosing(results):
+                    reply = await anext(results)
+            yield reply
+        elif self._start_media_command(event, results):
+            yield event.plain_result("视频已转入后台生成，完成后会发到本会话。")
+
+    async def _video_results(
+        self, event: AstrMessageEvent, args: VideoCommandArgs, selected_model: str,
+        first_frame: str | None, last_frame: str | None, subject_reference: list[dict] | None,
+    ):
+        try:
             result = await self._video.generate(
                 prompt=args.prompt,
                 model=selected_model,
@@ -1864,43 +1946,31 @@ class Main(star.Star):
                 )
                 return
 
-            yield event.plain_result(f"⏳ 视频生成中（最长 {self._video_timeout}s）...")
             try:
-                final = await self._video.wait_for_completion(
-                    task_id,
+                final, saved = await wait_and_download_video(
+                    self._video, task_id, model=selected_model,
                     poll_interval=args.poll_interval or self._video_poll_interval,
-                    timeout=self._video_timeout,
-                    model=selected_model,
+                    timeout=self._video_timeout, cache_dir=str(self._cache_dir),
                 )
-                fid = final.get("file_id", "")
-                v2_url = final.get("video_url", "")
-                if not fid and not v2_url:
-                    yield event.plain_result("视频生成完成，但未返回可下载文件。")
-                    return
-
-                try:
-                    safe_task_id = (
-                        task_id
-                        if re.fullmatch(r"[A-Za-z0-9_-]+", str(task_id))
-                        else uuid.uuid4().hex
-                    )
-                    video_path = str(self._cache_dir / f"mmx_video_{safe_task_id}.mp4")
-                    saved = await self._video.download(
-                        fid, video_path, video_url=v2_url or None
-                    )
-                    yield event.chain_result([Video(file=saved)])
-                except Exception as e:
-                    logger.warning(f"[mmx] 视频下载失败: {e}")
-                    if v2_url:
-                        yield event.chain_result([Video(file=v2_url)])
-                    else:
-                        yield event.plain_result(
-                            "视频生成完成，但下载失败，无法直接发送视频。"
-                        )
             except TimeoutError:
                 yield event.plain_result(
                     f"⏰ 视频生成超时。{task_info}，请前往 MiniMax 控制台查看。"
                 )
+                return
+            if saved:
+                if event.get_platform_name() == "webchat":
+                    yield event.chain_result([Comp.File(name=Path(saved).name, file=saved)])
+                else:
+                    yield event.chain_result([Video(file=saved)])
+            elif url := final.get("video_url"):
+                if event.get_platform_name() == "webchat":
+                    yield event.plain_result(f"视频下载失败，可直接访问：\n{url}")
+                else:
+                    yield event.chain_result([Video(file=url)])
+            elif final.get("file_id"):
+                yield event.plain_result("视频生成完成，但下载失败，无法直接发送视频。")
+            else:
+                yield event.plain_result("视频生成完成，但未返回可下载文件。")
         except MiniMaxError as e:
             yield event.plain_result(friendly_message(e))
         except Exception as e:

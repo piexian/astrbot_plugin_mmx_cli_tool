@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import httpx
 
-from support import Event, WebApiContext, plugin_modules
+from support import Event, MediaCommandEvent, WebApiContext, plugin_modules
 
 CN = "https://api.minimax.cn"
 GLOBAL = "https://api.minimax.io"
@@ -210,6 +210,10 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_invalid_options_do_not_submit_from_any_entry(self):
+        for value in ("false", "true", 0, 1, None):
+            result = await self.tools["mmx_generate_video"].call(None, prompt="scene", noWait=value)
+            self.assertIn("noWait 必须为布尔值", json.loads(result)["error"])
+        self.assert_urls()
         for value in (True, 5.0, "5", -1, 0):
             for entry in (self.api.generate, self.sdk.generate_video):
                 with self.subTest(value=value), self.assertRaisesRegex(ValueError, "duration"):
@@ -231,15 +235,19 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
         self.assert_urls()
 
     async def test_command_default_last_frame_polls_then_delivers_file(self):
-        event = Event(f"mmx video scene --last-frame {IMAGE} --duration 4 --resolution 480P --ratio 4:3")
+        event = MediaCommandEvent(f"mmx video scene --last-frame {IMAGE} --duration 4 --resolution 480P --ratio 4:3")
         replies = [r async for r in self.plugin.mmx_video(event)]
+        self.assertEqual(1, len(replies))
+        self.assertIn("后台", replies[0])
+        self.assert_urls()
+        await event.background_task
         self.assert_urls(("POST", CN + "/v2/video_generation"), ("GET", CN + V2_QUERY), ("GET", CDN))
         self.assertEqual({
             "model": H3 + "-Lite", "duration": 4, "resolution": "480P", "ratio": "adaptive",
             "content": [{"type": "text", "text": "scene"},
                         {"type": "image_url", "role": "last_frame", "image_url": {"url": IMAGE}}],
         }, json.loads(self.requests[0].content))
-        path = Path(replies[-1][0].file)
+        path = Path(event.sent[0][0].file)
         self.assertEqual(self.plugin._cache_dir, path.parent)
         self.assertEqual(b"video-fixture", path.read_bytes())
 

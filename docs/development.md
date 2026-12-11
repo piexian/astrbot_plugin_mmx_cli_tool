@@ -318,8 +318,9 @@ LLM 工具的 JSON 形态：
 注册：
 
 - `Main.__init__` 构造 `self._tools`（18 个）并 `context.add_llm_tools(*self._tools)`。
-- 生图、音乐、音效和等待视频使用 `is_background_task=True`。v4.30.4 的权限包装没有复制这个标志；`@filter.on_using_llm_tool()` 会比对选中工具与原工具的 `tool_ref`（来源、插件 ID 和名称），只在本插件的包装上补标。权限检查、后台编号、取消、唤醒和消息投递仍由宿主处理，`send_to_user=False` 时在前台返回结果。
-- `mmx_generate_video(noWait=true)` 返回 MiniMax 远端 ID，`mmx_video_task_wait` 只轮询并下载。两种等待方式共用结果处理，SDK、指令和工作台不自行唤醒 Agent。
+- 生图、音乐、音效、视频生成和等待工具声明 `is_background_task=True`。4.30.4 为每个事件新建权限包装，但不复制后台标志。`on_using_llm_tool` 核对 `tool_ref` 后为本次调用设置包装的标志，不修改原工具。同一包装按序调用时，只有视频生成的布尔 `noWait=true` 走前台。权限检查、后台编号和唤醒均由宿主负责；`send_to_user=False` 时宿主直接返回结果。
+- `mmx_generate_video(noWait=true)` 只返回远端任务 ID 和模型，不轮询或唤醒。默认生成与 `mmx_video_task_wait` 共用按原模型等待和下载的逻辑，等待工具不重新提交。
+- `/mmx music` 和 `/mmx video` 将任务登记到 `active_event_registry`，用插件的媒体 operation 跟踪至回送结束。附件在前台按来源解析；后台通过 `context.send_message` 投递到原 UMO，不支持主动发送的平台使用原事件回复。WebChat 的活动流和历史都接收视频文件；音乐仍用语音组件，历史直接复制已下载的 MP3/WAV，不经过 FFmpeg。直接指令不唤醒 Agent，`--no-wait`/`--async` 只在前台提交视频。
 - 封装对象由 `Main` 创建后注入；工具可读目录是 `data_dir` 加 `extra_allowed_dirs`（`allow_astrbot_temp_dir` 开启时为 AstrBot 临时目录），生成物写入 `cache_dir`。
 - 以图搜图工具实例 `Main._reverse_image_tool` 与 `/mmx reverse-image` 共用。
 
@@ -537,7 +538,7 @@ python -B -m unittest discover -s tests -p native_llm_payload.py -v
 python -B -m unittest discover -s tests -p native_background.py -v
 ```
 
-三个用例分别检查服务发布、消费者绑定及重载失效，Anthropic SDK 经本地传输发送的 JSON，以及后台媒体工具的权限包装和同名工具隔离。
+三个测试进程分别检查原生服务的发布与重载、Anthropic SDK 实际发出的 JSON，以及聊天媒体的权限、后台执行和 WebChat 回送。媒体测试还覆盖停止和卸载。
 
 给新指令或工具写测试：
 
