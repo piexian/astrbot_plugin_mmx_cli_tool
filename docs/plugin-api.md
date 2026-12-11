@@ -4,11 +4,11 @@
 
 在 AstrBot 4.30.4 及以上版本中，提供方 ID 为 `piexian/astrbot_plugin_mmx_cli_tool`，服务 ID 为 `minimax`。宿主只在插件初始化成功后发布服务，即使还没有配置 MiniMax 凭据，也能取得句柄。
 
-从 0.7.x 升级时，请把旧的 `get_service()` 调用改为 `context.service.require()`；1.0 已移除旧入口。如果消费者必须依赖本插件，可以在自己的 `metadata.yaml` 中声明：
+从 0.7.x 升级时，请把旧的 `get_service()` 调用改为 `context.service.require()`；0.8.0 已移除旧入口。如果消费者必须依赖本插件，可以在自己的 `metadata.yaml` 中声明：
 
 ```yaml
 dependencies:
-  piexian/astrbot_plugin_mmx_cli_tool: ">=1.0,<2"
+  piexian/astrbot_plugin_mmx_cli_tool: ">=0.8.0,<0.9"
 ```
 
 声明后，宿主要求提供方已经初始化且版本匹配，才会加载消费者。如果 MiniMax 只是可选功能，请省略这项依赖，按需获取服务。

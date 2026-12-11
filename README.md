@@ -18,7 +18,7 @@
    - **自己填写 API Key**：到 [MiniMax Token Plan（国内站）](https://platform.minimaxi.com/user-center/payment/token-plan) 获取 Key，填进插件配置的 `api_key`。同时把 `region` 选成 Key 所属的网站：`cn` 是国内站，`global` 是国际站。
 3. **试一试**：发送 `/mmx image 一只戴帽子的猫`，稍等片刻就能收到图片。
 
-运行要求：AstrBot 4.30.4 及以上，Python 3.12 及以上，httpx 0.28.1 及以上。
+运行要求：AstrBot 4.30.4 及以上，Python 3.12 及以上。
 
 ## 需要准备什么
 
@@ -315,7 +315,7 @@ status = await service.get_status()
 
 ## 开发验证
 
-运行 `python -B -m unittest discover -s tests` 可检查离线业务。CI 保留 Python 3.12、3.13 × httpx 0.27.2、0.28.1 的离线矩阵，另用 Python 3.12 和正式版 AstrBot 4.30.4 分三个独立进程检查原生服务、LLM 请求体和后台工具权限。各项检查都不需要账号，命令见[开发文档](docs/development.md#12-测试)。
+运行 `python -B -m unittest discover -s tests` 可检查离线业务。CI 运行离线测试，另用正式版 AstrBot 分三个独立进程检查原生服务、LLM 请求体和后台工具权限。各项检查都不需要账号，命令见[开发文档](docs/development.md#12-测试)。
 
 ## 更新日志
 

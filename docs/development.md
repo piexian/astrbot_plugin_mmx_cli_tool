@@ -516,13 +516,13 @@ LLM 工具的 JSON 形态：
 
 本节说明如何运行测试、CI 的矩阵、离线桩的作用、为新指令或工具写测试的方法，以及 lint 的现状。
 
-运行：`python -B -m unittest discover -s tests`（加 `-v` 看明细）。只依赖 `httpx`，不需要 AstrBot 和 API Key。`tests/support.py` 把仓库目录的上一级加入 `sys.path`，测试以 `astrbot_plugin_mmx_cli_tool.main` 的包名导入，所以仓库目录名必须是 `astrbot_plugin_mmx_cli_tool`。
+运行：`python -B -m unittest discover -s tests`（加 `-v` 看明细）。离线测试不需要 AstrBot 和 API Key。`tests/support.py` 把仓库目录的上一级加入 `sys.path`，测试以 `astrbot_plugin_mmx_cli_tool.main` 的包名导入，所以仓库目录名必须是 `astrbot_plugin_mmx_cli_tool`。
 
 CI（`.github/workflows/tests.yml`）：
 
 - 推送或 PR 修改 Python 源码、`.pyi`、`metadata.yaml`、`web/`（不含 Markdown）或测试工作流时触发，也可以手动运行。
-- 离线矩阵在 Python 3.12、3.13 上分别安装 httpx 0.27.2、0.28.1，运行 `unittest discover -s tests`。
-- 独立的 `native-host` job 使用 Python 3.12 和 PyPI 的 `astrbot==4.30.4`；三个宿主用例各用一个 Python 进程和临时 `ASTRBOT_ROOT`，不需要账号。
+- 离线矩阵运行 `unittest discover -s tests`。
+- 独立的 `native-host` job 使用 PyPI 的正式版 AstrBot；三个宿主用例各用一个 Python 进程和临时 `ASTRBOT_ROOT`，不需要账号。
 
 离线桩：
 
