@@ -44,6 +44,7 @@ MODEL_CONTEXT_TOKENS = {
     "MiniMax-M3.1-Flash": DEFAULT_CONTEXT_TOKENS,
     "MiniMax-M3": DEFAULT_CONTEXT_TOKENS,
     "MiniMax-M4": 400_000,
+    "DeepSeek-Flash": 400_000,
 }
 DEFAULT_MODELS = list(MODEL_CONTEXT_TOKENS)
 #: WebUI 提供商源表单展示的占位/提醒（实际请求由插件覆盖）
@@ -56,6 +57,8 @@ MODELS = DEFAULT_MODELS
 
 _EFFORT_LEVELS = ("default", *model_catalog.NAMED_EFFORTS)
 _M4_MODEL = "minimax-m4"
+_DEEPSEEK_FLASH_MODEL = "deepseek-flash"
+_CATALOG_EFFORT_MODELS = frozenset({_M4_MODEL, _DEEPSEEK_FLASH_MODEL})
 _EFFORT_MODEL = "minimax-m3.1-flash"
 _SWITCH_MODEL = "minimax-m3"
 LLM_PATH_PREFIX = "/mavis/api/v1/llm"
@@ -546,7 +549,7 @@ class MiniMaxCodeProvider(ProviderAnthropic):
         self._legacy_effort = ""
         self._explicit_output_config: dict[str, Any] | None = None
         self._explicit_thinking: dict[str, Any] | None = None
-        if model not in (_M4_MODEL, _EFFORT_MODEL, _SWITCH_MODEL):
+        if model not in _CATALOG_EFFORT_MODELS and model not in (_EFFORT_MODEL, _SWITCH_MODEL):
             return
 
         self._legacy_effort = str(extra.pop("reasoning_effort", "") or "").strip().lower()
@@ -556,8 +559,8 @@ class MiniMaxCodeProvider(ProviderAnthropic):
         thinking = extra.pop("thinking", None)
         if isinstance(thinking, dict):
             self._explicit_thinking = thinking.copy()
-        if model == _M4_MODEL:
-            return  # M4 的合法档位随本次请求区域变化。
+        if model in _CATALOG_EFFORT_MODELS:
+            return  # 合法档位随本次请求区域的公开目录变化。
 
         provider_id = self.provider_config.get("id")
         if self._legacy_effort:
@@ -577,12 +580,17 @@ class MiniMaxCodeProvider(ProviderAnthropic):
             provider = copy(self)
             provider.provider_config = self.provider_config.copy()
             provider._configure_model_body(model)
-        if model == _M4_MODEL:
-            catalog = await _catalog_cache.get(self._current_region(), _module_models_fetcher)
-            provider._apply_m4_policy(payloads, catalog.m4)
+        if model in _CATALOG_EFFORT_MODELS:
+            region = self._current_region()
+            catalog = await _catalog_cache.get(region, _module_models_fetcher)
+            provider._apply_catalog_effort_policy(
+                payloads, catalog.policy_for(model, region)
+            )
         return provider
 
-    def _apply_m4_policy(self, payloads: dict, policy: model_catalog.EffortPolicy) -> None:
+    def _apply_catalog_effort_policy(
+        self, payloads: dict, policy: model_catalog.EffortPolicy
+    ) -> None:
         payloads.pop("thinking", None)
         output = payloads.get("output_config")
         output = output if isinstance(output, dict) else {}
@@ -600,7 +608,7 @@ class MiniMaxCodeProvider(ProviderAnthropic):
         payloads["output_config"] = {**output, **configured, "effort": effort}
 
     def _apply_thinking_config(self, payloads: dict) -> None:
-        if self._body_model != _M4_MODEL:
+        if self._body_model not in _CATALOG_EFFORT_MODELS:
             self._patch_m3_payloads(payloads)
             super()._apply_thinking_config(payloads)
 

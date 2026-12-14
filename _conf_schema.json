@@ -41,7 +41,7 @@
     "type": "string",
     "options": ["default", "low", "medium", "high", "xhigh", "max"],
     "default": "default",
-    "hint": "对 MiniMax-M4 和 MiniMax-M3.1-Flash 生效。M4 始终开启推理，default 跟随地区目录的推荐档位；离线时国内站用 default，国际站用 max。MiniMax-M3 只支持思考开关。"
+    "hint": "对 MiniMax-M4、DeepSeek-Flash 和 MiniMax-M3.1-Flash 生效。M4 与 DeepSeek-Flash 始终开启推理，default 跟随地区目录的推荐档位；离线时 M4 国内站用 default、国际站用 max，DeepSeek-Flash 两站均用 default。MiniMax-M3 只支持思考开关。"
   },
   "allow_astrbot_temp_dir": {
     "description": "允许读取 AstrBot 临时目录",
