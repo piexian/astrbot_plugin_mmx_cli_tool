@@ -1,5 +1,7 @@
 """MiniMax API 端点 URL 构建器。"""
 
+from urllib.parse import urlsplit
+
 # API 区域 → 基础地址
 REGIONS: dict[str, str] = {
     "global": "https://api.minimax.io",
@@ -70,22 +72,19 @@ def vision_endpoint(base: str) -> str:
     return f"{base}/v1/coding_plan/vlm"
 
 
-def _api_quota_host(base: str) -> str:
-    host = (
-        "https://api.minimaxi.com"
-        if "minimaxi.com" in base
-        else "https://api.minimax.io"
+def _is_cn_host(base: str) -> bool:
+    host = (urlsplit(base).hostname or "").lower()
+    return host in {"minimaxi.com", "minimax.cn"} or host.endswith(
+        (".minimaxi.com", ".minimax.cn")
     )
-    return host
+
+
+def _api_quota_host(base: str) -> str:
+    return "https://api.minimaxi.com" if _is_cn_host(base) else "https://api.minimax.io"
 
 
 def _www_quota_host(base: str) -> str:
-    host = (
-        "https://www.minimaxi.com"
-        if "minimaxi.com" in base
-        else "https://www.minimax.io"
-    )
-    return host
+    return "https://www.minimaxi.com" if _is_cn_host(base) else "https://www.minimax.io"
 
 
 def quota_endpoint(base: str) -> str:

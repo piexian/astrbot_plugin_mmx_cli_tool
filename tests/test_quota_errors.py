@@ -11,6 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from support import plugin_modules
 
+from astrbot_plugin_mmx_cli_tool.mmx.endpoints import (  # noqa: E402
+    account_balance_endpoint, quota_endpoints,
+)
 from astrbot_plugin_mmx_cli_tool.mmx.errors import (  # noqa: E402
     ErrorCategory, classify_error, friendly_message,
 )
@@ -129,6 +132,32 @@ class QuotaTests(unittest.TestCase):
         ])["general"]["current"]
         self.assertIsNone(merged["remaining"])
         self.assertEqual(80, merged["remaining_percent"])
+
+    def test_quota_endpoints_recognize_minimax_cn_without_matching_proxy(self):
+        for cn_base in ("https://api.minimax.cn", "https://api.minimaxi.com"):
+            with self.subTest(base=cn_base):
+                self.assertEqual(
+                    "https://api.minimaxi.com/account/query_balance",
+                    account_balance_endpoint(cn_base),
+                )
+                self.assertEqual(
+                    [
+                        "https://api.minimaxi.com/v1/token_plan/remains",
+                        "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains",
+                        "https://www.minimaxi.com/v1/token_plan/remains",
+                    ],
+                    quota_endpoints(cn_base),
+                )
+        for non_cn_base in ("https://api.minimax.io", "https://api.minimax.cn.proxy.example"):
+            with self.subTest(base=non_cn_base):
+                self.assertEqual(
+                    "https://api.minimax.io/account/query_balance",
+                    account_balance_endpoint(non_cn_base),
+                )
+                self.assertEqual(
+                    "https://api.minimax.io/v1/token_plan/remains",
+                    quota_endpoints(non_cn_base)[0],
+                )
 
 
 class ErrorTests(unittest.TestCase):
