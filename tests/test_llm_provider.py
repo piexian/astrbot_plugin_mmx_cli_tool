@@ -440,6 +440,21 @@ class ProviderBehaviorTests(unittest.IsolatedAsyncioTestCase):
         with catalog_transport(self.llm_provider, handler):
             self.assertEqual(await self.provider.get_models(), order)
 
+    async def test_get_models_keeps_empty_catalog_when_all_models_disabled(self):
+        def handler(request):
+            return httpx.Response(
+                200,
+                json=public_catalog(
+                    {
+                        "MiniMax-M4": {"enabled": False},
+                        "DeepSeek-Flash": {"enabled": False},
+                    }
+                ),
+            )
+
+        with catalog_transport(self.llm_provider, handler):
+            self.assertEqual(await self.provider.get_models(), [])
+
     async def test_get_models_offline_lists_m4_and_deepseek_without_changing_default(self):
         def offline(request):
             raise httpx.ConnectError("offline", request=request)

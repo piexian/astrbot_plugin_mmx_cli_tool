@@ -99,15 +99,19 @@ def _parse_catalog(payload: Any, region: str) -> ModelCatalog | None:
     if not isinstance(models, dict) or not models:
         return None
 
-    enabled_models = {
+    catalog_models = {
         model_id: entry
         for model_id, entry in models.items()
-        if isinstance(model_id, str)
-        and model_id.strip()
-        and not (isinstance(entry, dict) and entry.get("enabled") is False)
+        if isinstance(model_id, str) and model_id.strip()
     }
-    if not enabled_models:
+    if not catalog_models:
         return None
+
+    enabled_models = {
+        model_id: entry
+        for model_id, entry in catalog_models.items()
+        if not (isinstance(entry, dict) and entry.get("enabled") is False)
+    }
 
     order = config.get("model_order")
     if not isinstance(order, list) or not all(isinstance(m, str) for m in order):
@@ -115,8 +119,6 @@ def _parse_catalog(payload: Any, region: str) -> ModelCatalog | None:
     model_ids = tuple(
         dict.fromkeys(m for m in [*order, *enabled_models] if m in enabled_models)
     )
-    if not model_ids:
-        return None
 
     policies = dict(_offline_policies(region))
     for model_id, entry in enabled_models.items():
