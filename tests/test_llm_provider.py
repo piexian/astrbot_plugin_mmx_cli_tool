@@ -423,25 +423,46 @@ class ProviderBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_get_models_uses_public_catalog_order(self):
-        order = ["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "catalog-only"]
+        order = ["MiniMax-M4", "DeepSeek-Flash", "MiniMax-M3.1-Flash", "MiniMax-M3", "catalog-only"]
 
         def handler(request):
             self.assertEqual(request.url.path, "/mavis/api/v1/models")
             self.assertEqual(dict(request.url.params), {"region": "cn", "buildEnv": "prod"})
-            models = dict.fromkeys(reversed(order), {})
-            return httpx.Response(200, json=public_catalog(models, order=order))
+            models = {
+                **dict.fromkeys(reversed(order), {}),
+                "disabled-model": {"enabled": False},
+            }
+            return httpx.Response(
+                200,
+                json=public_catalog(models, order=[*order, "disabled-model"]),
+            )
 
         with catalog_transport(self.llm_provider, handler):
             self.assertEqual(await self.provider.get_models(), order)
 
-    async def test_get_models_offline_lists_m4_without_changing_default(self):
+    async def test_get_models_keeps_empty_catalog_when_all_models_disabled(self):
+        def handler(request):
+            return httpx.Response(
+                200,
+                json=public_catalog(
+                    {
+                        "MiniMax-M4": {"enabled": False},
+                        "DeepSeek-Flash": {"enabled": False},
+                    }
+                ),
+            )
+
+        with catalog_transport(self.llm_provider, handler):
+            self.assertEqual(await self.provider.get_models(), [])
+
+    async def test_get_models_offline_lists_m4_and_deepseek_without_changing_default(self):
         def offline(request):
             raise httpx.ConnectError("offline", request=request)
 
         with catalog_transport(self.llm_provider, offline):
             self.assertEqual(
                 await self.provider.get_models(),
-                ["MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M4"],
+                ["MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M4", "DeepSeek-Flash"],
             )
         self.assertEqual(self.provider.get_model(), "MiniMax-M3.1-Flash")
 
@@ -692,18 +713,80 @@ class PayloadPreparationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("reasoning_effort", final)
                     self.assertEqual(final["temperature"], 0.7)
 
+    async def test_deepseek_flash_uses_own_catalog_policy_and_offline_default(self):
+        self.catalog_reply = lambda request: httpx.Response(
+            200,
+            json=public_catalog(
+                {
+                    "MiniMax-M4": {
+                        "effort_options": ["low", "max"],
+                        "default_effort": "max",
+                    },
+                    "DeepSeek-Flash": {
+                        "effort_options": ["low", "high", "default"],
+                        "default_effort": "default",
+                    },
+                }
+            ),
+        )
+        provider = self._config_provider(
+            {
+                "model": "DeepSeek-Flash",
+                "anth_thinking_config": {"budget": 2048},
+                "custom_extra_body": {
+                    "thinking": {"type": "disabled"},
+                    "output_config": {"format": {"type": "json_schema"}},
+                },
+            }
+        )
+        for region in ("cn", "global"):
+            self.region = region
+            for level, expected in (
+                ("default", "default"),
+                ("high", "high"),
+                ("medium", "default"),  # 不在目录选项中时回退 default_effort
+            ):
+                self.effort_holder["value"] = level
+                for stream in (False, True):
+                    with self.subTest(region=region, level=level, stream=stream):
+                        final, _ = await self._captured_final(provider, stream=stream)
+                        self.assertNotIn("thinking", final)
+                        self.assertEqual(
+                            final["output_config"],
+                            {"format": {"type": "json_schema"}, "effort": expected},
+                        )
+
+        # 离线快照：DeepSeek-Flash 国内与国际站默认均为 default，M4 国际站为 max。
+        self.llm_provider._catalog_cache._entries.clear()
+        self.catalog_reply = lambda _: httpx.Response(503)
+        self.region = "global"
+        self.effort_holder["value"] = "default"
+        ds_final, _ = await self._captured_final(provider)
+        m4_final, _ = await self._captured_final(
+            provider, payloads={"model": "MiniMax-M4"}
+        )
+        self.assertEqual(
+            ds_final["output_config"],
+            {"format": {"type": "json_schema"}, "effort": "default"},
+        )
+        self.assertEqual(
+            m4_final["output_config"],
+            {"format": {"type": "json_schema"}, "effort": "max"},
+        )
+
     async def test_request_model_selects_policy_without_changing_provider(self):
         self.region = "global"
         extra = {"thinking": {"type": "disabled"}, "reasoning_effort": "high"}
         expected = {
             "MiniMax-M4": {"output_config": {"effort": "high"}},
+            "DeepSeek-Flash": {"output_config": {"effort": "high"}},
             "MiniMax-M3": {"thinking": {"type": "disabled"}},
             "MiniMax-M4-Preview": extra,
             "MiniMax-M3.1-Flash": {
                 "thinking": {"type": "disabled"}, "output_config": {"effort": "high"},
             },
         }
-        for configured in ("MiniMax-M3", "MiniMax-M4", "custom"):
+        for configured in ("MiniMax-M3", "MiniMax-M4", "DeepSeek-Flash", "custom"):
             provider = self._config_provider(
                 {"model": configured, "custom_extra_body": extra}
             )
@@ -719,6 +802,7 @@ class PayloadPreparationTests(unittest.IsolatedAsyncioTestCase):
     async def test_extra_body_model_selects_final_policy(self):
         for model, fields in (
             ("MiniMax-M4", {"output_config": {"effort": "default"}}),
+            ("DeepSeek-Flash", {"output_config": {"effort": "default"}}),
             ("custom", {"thinking": {"type": "disabled"}}),
         ):
             extra = {"model": model, "thinking": {"type": "disabled"}}
@@ -1373,6 +1457,7 @@ class ProviderSourceTests(unittest.IsolatedAsyncioTestCase):
                             ("mmx_minimax_code/MiniMax-M3.1-Flash", 512000),
                             ("mmx_minimax_code/MiniMax-M3", 512000),
                             ("mmx_minimax_code/MiniMax-M4", 400000),
+                            ("mmx_minimax_code/DeepSeek-Flash", 400000),
                         ],
                     )
                     for entry in config["provider"]:
@@ -1387,7 +1472,27 @@ class ProviderSourceTests(unittest.IsolatedAsyncioTestCase):
                     await plugin._ensure_provider_source()
                     self.assertEqual(config.saved, 1)
                     self.assertEqual(len(config["provider_sources"]), 1)
-                    self.assertEqual(len(config["provider"]), 3)
+                    self.assertEqual(len(config["provider"]), 4)
+
+
+    async def test_provider_source_save_failure_retries_on_next_sync(self):
+        with provider_stubs():
+            with tempfile.TemporaryDirectory() as tmp:
+                with plugin_modules(Path(tmp)) as (main, _):
+                    context, config, _ = make_fake_context()
+                    plugin = main.Main(context, {"api_key": ["k"]})
+                    self.addAsyncCleanup(plugin.terminate)
+
+                    save = AsyncMock(side_effect=[OSError("disk full"), True])
+                    config.save_config_async = save
+                    with self.assertRaises(OSError):
+                        await plugin._ensure_provider_source()
+                    self.assertTrue(plugin._provider_source_save_pending)
+                    self.assertEqual(len(config["provider"]), 4)
+
+                    await plugin._ensure_provider_source()
+                    self.assertFalse(plugin._provider_source_save_pending)
+                    self.assertEqual(save.await_count, 2)
 
 
     async def test_region_change_does_not_touch_sources_or_reload(self):
@@ -1794,11 +1899,13 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
                         manager.inst_map[entry_b["id"]],
                         llm_provider.MiniMaxCodeProvider,
                     )
-                    m4 = config["provider"][-1]
+                    added = config["provider"][2:]
                     self.assertEqual(
-                        (m4["model"], m4["max_context_tokens"]), ("MiniMax-M4", 400000)
+                        [(item["model"], item["max_context_tokens"]) for item in added],
+                        [("MiniMax-M4", 400000), ("DeepSeek-Flash", 400000)],
                     )
-                    self.assertIn(m4["id"], manager.inst_map)
+                    for item in added:
+                        self.assertIn(item["id"], manager.inst_map)
                     self.assertEqual(config["provider"][0]["max_context_tokens"], 1000000)
                     # 再次恢复（登录/区域同步路径）不产生新实例
                     insts_before = list(manager.provider_insts)
@@ -1820,6 +1927,7 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
                         self._entry("MiniMax-M3.1-Flash"),
                         self._entry("MiniMax-M3"),
                         self._entry("MiniMax-M4", max_context_tokens=1000000),
+                        self._entry("DeepSeek-Flash", max_context_tokens=400000),
                     ]
                     config["provider"].extend(entries)
                     setattr(manager, main._PROVIDER_HOT_FLAG, True)
@@ -1848,7 +1956,7 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     await plugin.initialize()  # 冷启动：只写配置
                     for entry in list(config["provider"]):
                         await manager.load_provider(dict(entry))  # AstrBot 原生加载
-                    self.assertEqual(len(manager.provider_insts), 3)
+                    self.assertEqual(len(manager.provider_insts), 4)
 
                     await plugin.terminate()  # 插件重载：清理全部并打标记
                     self.assertEqual(manager.provider_insts, [])
@@ -1858,7 +1966,7 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     plugin2 = main.Main(context, {"api_key": ["k"]})
                     await plugin2.initialize()
                     self.addAsyncCleanup(plugin2.terminate)
-                    self.assertEqual(len(manager.provider_insts), 3)
+                    self.assertEqual(len(manager.provider_insts), 4)
                     for inst in manager.provider_insts:
                         self.assertIsInstance(inst, llm_provider.MiniMaxCodeProvider)
 
@@ -1919,7 +2027,11 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
                             for pid, inst in manager.inst_map.items()
                             if inst is not foreign
                         ],
-                        [entry_on["id"], "mmx_minimax_code/MiniMax-M4"],
+                        [
+                            entry_on["id"],
+                            "mmx_minimax_code/MiniMax-M4",
+                            "mmx_minimax_code/DeepSeek-Flash",
+                        ],
                     )
 
     async def test_reload_logs_key_events_without_tokens(self):
@@ -1981,7 +2093,7 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("恢复完成", joined)
                     self.assertIn(
                         "MiniMax Code 实例恢复结果：成功终止 0 个旧实例，"
-                        "成功加载 2 个模型，2 项待重试失败",
+                        "成功加载 3 个模型，2 项待重试失败",
                         joined,
                     )
                     self.assertIn("下次同步或重载插件可重试", joined)
@@ -2097,6 +2209,7 @@ class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
                         self._entry("MiniMax-M3.1-Flash"),
                         self._entry("MiniMax-M3"),
                         self._entry("MiniMax-M4"),
+                        self._entry("DeepSeek-Flash"),
                     ]
                     config["provider"].extend(entries)
                     plugin = main.Main(context, {"api_key": ["k"]})

@@ -1,10 +1,10 @@
-"""MiniMax Code 公开模型目录与 M4 地区推理档位。"""
+"""MiniMax Code 公开模型目录与按模型地区推理档位。"""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any
 
@@ -32,11 +32,22 @@ class EffortPolicy:
         return self.default
 
 
-# 桌面端 3.1.24 的国内站与国际站公开目录快照。
-_OFFLINE_M4 = {
-    "cn": EffortPolicy((*NAMED_EFFORTS, "default"), "default"),
-    "global": EffortPolicy(NAMED_EFFORTS, "max"),
+# 桌面端 3.1.26 的国内站与国际站公开目录快照。
+_DEFAULT_OFFLINE_POLICY = EffortPolicy((*NAMED_EFFORTS, "default"), "default")
+_OFFLINE_POLICIES: dict[str, dict[str, EffortPolicy]] = {
+    "cn": {
+        "minimax-m4": EffortPolicy((*NAMED_EFFORTS, "default"), "default"),
+        "deepseek-flash": EffortPolicy((*NAMED_EFFORTS, "default"), "default"),
+    },
+    "global": {
+        "minimax-m4": EffortPolicy(NAMED_EFFORTS, "max"),
+        "deepseek-flash": EffortPolicy((*NAMED_EFFORTS, "default"), "default"),
+    },
 }
+
+
+def _offline_policies(region: str) -> dict[str, EffortPolicy]:
+    return _OFFLINE_POLICIES.get(region, _OFFLINE_POLICIES["cn"])
 
 
 @dataclass(frozen=True)
@@ -44,6 +55,33 @@ class ModelCatalog:
     models: tuple[str, ...]
     m4: EffortPolicy
     ttl_seconds: int = _DEFAULT_TTL
+    policies: dict[str, EffortPolicy] = field(default_factory=dict)
+
+    def policy_for(self, model: str, region: str = "cn") -> EffortPolicy:
+        key = str(model).strip().lower()
+        if key in self.policies:
+            return self.policies[key]
+        if key == "minimax-m4":
+            return self.m4
+        return _offline_policies(region).get(key, _DEFAULT_OFFLINE_POLICY)
+
+
+def _parse_effort_policy(entry: Any) -> EffortPolicy | None:
+    if not isinstance(entry, dict):
+        return None
+    options = entry.get("effort_options")
+    if not (
+        isinstance(options, list)
+        and options
+        and all(isinstance(v, str) and v.strip() for v in options)
+    ):
+        return None
+    efforts = tuple(v.strip() for v in options)
+    raw_default = entry.get("default_effort")
+    default = raw_default.strip() if isinstance(raw_default, str) else None
+    if default not in efforts:
+        default = efforts[len(efforts) // 2]
+    return EffortPolicy(efforts, default)
 
 
 def _parse_catalog(payload: Any, region: str) -> ModelCatalog | None:
@@ -61,32 +99,37 @@ def _parse_catalog(payload: Any, region: str) -> ModelCatalog | None:
     if not isinstance(models, dict) or not models:
         return None
 
+    catalog_models = {
+        model_id: entry
+        for model_id, entry in models.items()
+        if isinstance(model_id, str) and model_id.strip()
+    }
+    if not catalog_models:
+        return None
+
+    enabled_models = {
+        model_id: entry
+        for model_id, entry in catalog_models.items()
+        if not (isinstance(entry, dict) and entry.get("enabled") is False)
+    }
+
     order = config.get("model_order")
     if not isinstance(order, list) or not all(isinstance(m, str) for m in order):
         order = []
-    model_ids = tuple(dict.fromkeys(m for m in [*order, *models] if m in models and m.strip()))
-    if not model_ids:
-        return None
-    m4 = models.get("MiniMax-M4")
-    policy = _OFFLINE_M4[region]
-    if isinstance(m4, dict):
-        options = m4.get("effort_options")
-        if (
-            isinstance(options, list)
-            and options
-            and all(isinstance(v, str) and v.strip() for v in options)
-        ):
-            efforts = tuple(v.strip() for v in options)
-            raw_default = m4.get("default_effort")
-            default = raw_default.strip() if isinstance(raw_default, str) else None
-            if default not in efforts:
-                default = efforts[len(efforts) // 2]
-            policy = EffortPolicy(efforts, default)
+    model_ids = tuple(
+        dict.fromkeys(m for m in [*order, *enabled_models] if m in enabled_models)
+    )
+
+    policies = dict(_offline_policies(region))
+    for model_id, entry in enabled_models.items():
+        parsed = _parse_effort_policy(entry)
+        if parsed is not None:
+            policies[model_id.strip().lower()] = parsed
 
     ttl = payload.get("ttlSeconds")
     if type(ttl) is not int or ttl <= 0:
         ttl = _DEFAULT_TTL
-    return ModelCatalog(model_ids, policy, ttl)
+    return ModelCatalog(model_ids, policies["minimax-m4"], ttl, policies=policies)
 
 
 async def fetch_model_catalog(region: str, transport: Any = None) -> ModelCatalog | None:
@@ -129,6 +172,7 @@ class RegionalCatalogCache:
                             models = tuple(dict.fromkeys((*names, *self._offline_models)))
                     except Exception as exc:
                         logger.debug(f"[mmx] 备用模型列表不可用：{type(exc).__name__}")
-                catalog = ModelCatalog(models, _OFFLINE_M4[region])
+                offline = _offline_policies(region)
+                catalog = ModelCatalog(models, offline["minimax-m4"], policies=dict(offline))
             self._entries[region] = monotonic() + catalog.ttl_seconds, catalog
             return catalog

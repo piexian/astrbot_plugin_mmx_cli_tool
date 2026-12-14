@@ -342,9 +342,9 @@ LLM 工具的 JSON 形态：
 - `Main.initialize` 在 AstrBot 的[供应商类型列表](images/add-provider-minimax-code.png)注册 `minimax_code`：同一适配器类可以重复注册，其他类占用同名类型时报错且不发布服务。回滚和卸载只清理仍归本实例的注册、供应商和回调。
 - `MiniMaxCodeProvider` 继承 AstrBot 的 `ProviderAnthropic`，用 Claude Messages 协议直连 `agent.minimax.cn` / `agent.minimax.io` 的 `/mavis/api/v1/llm`。
 - 提供商源里的 API Base URL 与 API Key 只是占位提醒（`API_BASE_PLACEHOLDER`、`API_KEY_NOTICE`），实际令牌由插件注入；令牌到期或遇到 401 时自动刷新并重试（第 4 节）。
-- 「获取模型列表」和首次 M4 请求共用当前地区的公开目录 `/mavis/api/v1/models`，按 `ttlSeconds` 缓存。目录不可用时，插件缓存地区快照 300 秒。其他模型的对话不拉目录。
-- 在线列表保留目录排序；离线列表包含 M3.1-Flash、M3 和 M4。M3.1-Flash 仍是插件默认模型，两个 M3 模型按 512000 注册。M4 按 400000 注册，目录另有 1000000 可选。
-- 普通和流式请求都按实际模型选择策略。M4 省略 `thinking`，在 `output_config` 中只设置 `effort`。显式档位按目录的 `effort_options` 校验；未指定时读取工作台设置。`default` 跟随 `default_effort`，离线快照为国内站 `default`、国际站 `max`。
+- 「获取模型列表」和首次 M4 / DeepSeek-Flash 请求共用当前地区的公开目录 `/mavis/api/v1/models`，按 `ttlSeconds` 缓存。目录不可用时，插件缓存地区快照 300 秒。其他模型的对话不拉目录。
+- 在线列表保留目录排序并过滤 `enabled: false` 的模型；离线列表包含 M3.1-Flash、M3、M4 和 DeepSeek-Flash。M3.1-Flash 仍是插件默认模型，两个 M3 模型按 512000 注册。M4 与 DeepSeek-Flash 按 400000 注册，目录另有 1000000 可选。
+- 普通和流式请求都按实际模型选择策略。M4 与 DeepSeek-Flash 省略 `thinking`，在 `output_config` 中只设置 `effort`。显式档位按目录对应模型的 `effort_options` 校验；未指定时读取工作台设置。`default` 跟随对应模型的 `default_effort`，离线快照中 M4 为国内站 `default`、国际站 `max`，DeepSeek-Flash 两站均为 `default`。
 - 区域：请求区域只跟随 `/mmx login` 的登录区域，提供商源配置里不再需要 `region`（旧配置里的该字段被忽略，未登录时兜底国内站）。实现是出站请求的 httpx 事件钩子 `_rewrite_outgoing_headers`：按当前登录区域改写目标主机，路径和查询不变，所以切换区域无需重载。
 
 提供商源与自动创建开关 `auto_create_provider_source`，状态由 `Main._ensure_provider_source` 判定，存于 `Main._provider_source_state`：
@@ -479,7 +479,7 @@ LLM 工具的 JSON 形态：
 
 - 「团队方案（Team Plan）」看板始终是前端演示数据，本插件没有对应的后端接口。
 - 离线预览（页面未连上后端）时才会出现的演示内容：终端示例日志与「+ 模拟实时事件」、画布「+ 新建规格便签」按钮、媒体实验室的示例搜图结果、溯源来源和音轨。
-- 顶部状态栏通过 `config/effort` 保存 `thinking_effort`。M4 和 M3.1-Flash 在下一次请求读取该档位，M3 不使用它。
+- 顶部状态栏通过 `config/effort` 保存 `thinking_effort`。M4、DeepSeek-Flash 和 M3.1-Flash 在下一次请求读取该档位，M3 不使用它。
 
 ## 11. 安全设计
 

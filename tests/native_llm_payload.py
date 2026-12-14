@@ -42,7 +42,12 @@ class NativePayloadTests(unittest.IsolatedAsyncioTestCase):
             catalog_regions.append(region)
             m4 = {"effort_options": ["low", "medium", "high"],
                   "default_effort": {"cn": "medium", "en": "low"}[region]}
-            return httpx.Response(200, json=public_catalog({"MiniMax-M4": m4}))
+            ds = {"effort_options": ["low", "high", "default"],
+                  "default_effort": "default"}
+            return httpx.Response(
+                200,
+                json=public_catalog({"MiniMax-M4": m4, "DeepSeek-Flash": ds}),
+            )
 
         self.enterContext(catalog_transport(llm_provider, catalog_reply))
         sdk_http = getattr(_base_client, "httpx2", None) or _base_client.httpx
@@ -77,8 +82,10 @@ class NativePayloadTests(unittest.IsolatedAsyncioTestCase):
 
         for region, model, level, expected in (
             ("cn", "MiniMax-M4", "default", with_effort("medium")),
+            ("cn", "DeepSeek-Flash", "default", with_effort("default")),
             ("global", "MiniMax-M4", "default", with_effort("low")),
             ("global", "MiniMax-M4", "high", with_effort("high")),
+            ("global", "DeepSeek-Flash", "high", with_effort("high")),
             ("global", "MiniMax-M3", "default", {
                 "thinking": {"type": "enabled", "budget_tokens": 1024},
             }),
