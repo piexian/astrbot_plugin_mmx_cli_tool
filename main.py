@@ -331,6 +331,7 @@ class Main(star.Star):
         self._provider_source_warning = ""
         # 提供商源状态：managed / user_managed / conflict / disabled（未判定为空）
         self._provider_source_state = ""
+        self._provider_source_save_pending = False
         self._auto_create_provider_source = bool(
             config.get("auto_create_provider_source", True)
         )
@@ -880,10 +881,12 @@ class Main(star.Star):
             dirty = True
 
         if dirty:
+            self._provider_source_save_pending = True
+        if dirty or self._provider_source_save_pending:
             saved = await config.save_config_async()
+            self._provider_source_save_pending = False
             if saved and existing is None:
                 logger.info("[mmx] 已保存 MiniMax Code 提供商源 %s", PROVIDER_SOURCE_ID)
-
 
     async def _retire_native_providers(self, *, stale_only: bool) -> tuple[int, int]:
         """按类的来源识别旧模块，只关闭仍占有该 ID 的原生实例。"""

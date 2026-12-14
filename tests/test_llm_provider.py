@@ -1475,6 +1475,26 @@ class ProviderSourceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(config["provider"]), 4)
 
 
+    async def test_provider_source_save_failure_retries_on_next_sync(self):
+        with provider_stubs():
+            with tempfile.TemporaryDirectory() as tmp:
+                with plugin_modules(Path(tmp)) as (main, _):
+                    context, config, _ = make_fake_context()
+                    plugin = main.Main(context, {"api_key": ["k"]})
+                    self.addAsyncCleanup(plugin.terminate)
+
+                    save = AsyncMock(side_effect=[OSError("disk full"), True])
+                    config.save_config_async = save
+                    with self.assertRaises(OSError):
+                        await plugin._ensure_provider_source()
+                    self.assertTrue(plugin._provider_source_save_pending)
+                    self.assertEqual(len(config["provider"]), 4)
+
+                    await plugin._ensure_provider_source()
+                    self.assertFalse(plugin._provider_source_save_pending)
+                    self.assertEqual(save.await_count, 2)
+
+
     async def test_region_change_does_not_touch_sources_or_reload(self):
         """换区域重新登录后：不改源配置、不落盘、不重载已加载条目。"""
         from astrbot_plugin_mmx_cli_tool.mmx.oauth import OAuthToken
