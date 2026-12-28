@@ -405,8 +405,6 @@ class MatrixServiceTests(OfflineAsyncTestCase):
                 self.assertRaises(self.main.MediaTransferError),
             ):
                 await self.service.reverse_search_image(name)
-        with self.assertRaises(TypeError):
-            await self.service.reverse_search_image(str(outside), trusted_local=True)
         self.assertEqual([], self.requests)
 
     async def test_invalid_matrix_arguments_do_not_submit(self):
@@ -423,7 +421,7 @@ class MatrixServiceTests(OfflineAsyncTestCase):
         ):
             with (
                 self.subTest(method=call.__name__, kwargs=kwargs),
-                self.assertRaises((ValueError, TypeError)),
+                self.assertRaises(ValueError),
             ):
                 await call(*args, **kwargs)
         self.assertEqual([], self.requests)

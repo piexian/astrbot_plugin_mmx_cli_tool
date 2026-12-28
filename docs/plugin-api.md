@@ -42,6 +42,8 @@ class MediaConsumer:
 
 完整类型和默认值见[独立契约](../contract/minimax/__init__.pyi)。所有方法都是异步方法，只返回 JSON 数据，不发送聊天消息或唤醒 Agent。
 
+请按契约传参并使用类型检查。服务装饰器不在运行时绑定参数，也不保证拦截未知关键字或缺参。服务仍会在提交前检查参数值、路径和所需权限。
+
 ```python
 generate_image(prompt, *, subject_ref=None, reference_images=..., **options) -> dict
 search_images(query, *, prompt=None, providers=None) -> list[dict]

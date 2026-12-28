@@ -10,7 +10,7 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from types import EllipsisType
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -74,12 +74,12 @@ class ImageAPI:
         model: str | None = None,
         n: int = 1,
         aspect_ratio: str | None = None,
-        resolution: str | None = None,
+        resolution: Literal["1K", "2K", "4K"] | None = None,
         width: int | None = None,
         height: int | None = None,
         size: str | None = None,
-        area: str | None = None,
-        response_format: str = "url",
+        area: Literal["1K", "2K", "4K"] | None = None,
+        response_format: Literal["url", "base64"] = "url",
         prompt_optimizer: bool = True,
         aigc_watermark: bool = False,
         subject_reference: list[dict[str, Any]] | None = None,

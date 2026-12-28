@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import inspect
 import math
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
 from functools import wraps
 from pathlib import Path
+from types import CoroutineType, EllipsisType
+from typing import TYPE_CHECKING, Any, Concatenate, Literal
 
-from ..service_protocol import MiniMaxProtocol
+from ..service_protocol import JsonObject, MiniMaxProtocol, _Pronunciation
 from .apis.transcription import TranscriptionOptions
 from .errors import ErrorCategory, MiniMaxError
 from .matrix import LOGIN_HINT
@@ -72,21 +74,20 @@ def _timeout(value):
         raise ValueError("timeout 必须为有限非负秒数或 None")
 
 
-def _optional_texts(options, names):
-    for name in names:
-        if options.get(name) is not None and not isinstance(options[name], str):
+def _optional_texts(**options: object) -> None:
+    for name, value in options.items():
+        if value is not None and not isinstance(value, str):
             raise ValueError(f"{name} 必须为字符串")
 
 
 def _business(*, open_key: bool):
-    def decorate(method):
-        signature = inspect.signature(getattr(MiniMaxProtocol, method.__name__))
-
+    def decorate[R, **P](
+        method: Callable[Concatenate[MiniMaxService, P], Awaitable[R]],
+    ) -> Callable[Concatenate[MiniMaxService, P], CoroutineType[Any, Any, R]]:
         @wraps(method)
-        async def call(self, *args, **kwargs):
+        async def call(self: MiniMaxService, /, *args: P.args, **kwargs: P.kwargs) -> R:
             with self._operation():
                 self._check(open_key=open_key)
-                signature.bind(self, *args, **kwargs)
                 return copy.deepcopy(await method(self, *args, **kwargs))
 
         return call
@@ -104,7 +105,7 @@ class MiniMaxService:
         self._changed = asyncio.Event()
         self._active: dict[asyncio.Event, asyncio.Task | None] = {}
 
-    async def get_status(self) -> dict:
+    async def get_status(self) -> JsonObject:
         self._check_closed()
         return {
             "api_version": 1,
@@ -114,7 +115,7 @@ class MiniMaxService:
             "reason": self._reason,
         }
 
-    async def capabilities(self) -> dict:
+    async def capabilities(self) -> JsonObject:
         self._check_closed()
         return {"api_version": 1, "features": list(FEATURES)}
 
@@ -166,7 +167,7 @@ class MiniMaxService:
                 raise
             raise asyncio.CancelledError("插件已卸载") from exc
 
-    async def wait_ready(self, timeout=None) -> dict:
+    async def wait_ready(self, timeout: float | None = None) -> JsonObject:
         with self._operation(cancel_on_close=False):
             _timeout(timeout)
             try:
@@ -200,14 +201,43 @@ class MiniMaxService:
 
     @_business(open_key=False)
     async def generate_image(
-        self, prompt, *, subject_ref=None, reference_images=..., **options
-    ) -> dict:
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        n: int = 1,
+        aspect_ratio: str | None = None,
+        resolution: Literal["1K", "2K", "4K"] | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        size: str | None = None,
+        area: Literal["1K", "2K", "4K"] | None = None,
+        response_format: Literal["url", "base64"] = "url",
+        prompt_optimizer: bool = True,
+        aigc_watermark: bool = False,
+        subject_reference: list[dict[str, str | list[str]]] | None = None,
+        subject_ref: str | None = None,
+        reference_images: list[str] | EllipsisType = ...,
+        seed: int | None = None,
+    ) -> JsonObject:
         return await self._plugin._image.generate(
             prompt,
+            model=model,
+            n=n,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+            width=width,
+            height=height,
+            size=size,
+            area=area,
+            response_format=response_format,
+            prompt_optimizer=prompt_optimizer,
+            aigc_watermark=aigc_watermark,
+            subject_reference=subject_reference,
             subject_ref=subject_ref,
             reference_images=reference_images,
+            seed=seed,
             _before_submit=lambda route: self._check(open_key=route != "matrix"),
-            **options,
         )
 
     @asynccontextmanager
@@ -220,10 +250,14 @@ class MiniMaxService:
 
     @_business(open_key=False)
     async def search_images(
-        self, query: str, *, prompt: str | None = None, providers: list[str] | None = None
-    ) -> list[dict]:
+        self,
+        query: str,
+        *,
+        prompt: str | None = None,
+        providers: list[str] | None = None,
+    ) -> list[JsonObject]:
         _text(query, "query")
-        _optional_texts({"prompt": prompt}, ("prompt",))
+        _optional_texts(prompt=prompt)
         if providers is not None:
             if not isinstance(providers, list):
                 raise ValueError("providers 必须为字符串列表")
@@ -233,7 +267,7 @@ class MiniMaxService:
             return await matrix.images_search_and_download(query, prompt, providers)
 
     @_business(open_key=False)
-    async def reverse_search_image(self, image: str) -> list[dict]:
+    async def reverse_search_image(self, image: str) -> list[JsonObject]:
         _text(image, "image")
         async with self._matrix_operation() as matrix:
             image_url = await self._plugin._reverse_image_tool.resolve_image_url(image)
@@ -242,17 +276,21 @@ class MiniMaxService:
 
     @_business(open_key=False)
     async def generate_music(
-        self, prompt: str, *, lyrics: str | None = None, audio_format: str = "mp3"
-    ) -> dict:
+        self,
+        prompt: str,
+        *,
+        lyrics: str | None = None,
+        audio_format: Literal["mp3", "wav"] = "mp3",
+    ) -> JsonObject:
         _text(prompt, "prompt")
-        _optional_texts({"lyrics": lyrics}, ("lyrics",))
+        _optional_texts(lyrics=lyrics)
         if audio_format not in ("mp3", "wav"):
             raise ValueError("audio_format 只支持 mp3 或 wav")
         async with self._matrix_operation() as matrix:
             return await matrix.batch_text_to_music(prompt, lyrics, audio_format)
 
     @_business(open_key=False)
-    async def generate_sound_effect(self, prompt: str) -> dict:
+    async def generate_sound_effect(self, prompt: str) -> JsonObject:
         _text(prompt, "prompt")
         async with self._matrix_operation() as matrix:
             return await matrix.batch_text_to_audio(prompt)
@@ -290,60 +328,92 @@ class MiniMaxService:
         )
 
     @_business(open_key=True)
-    async def generate_video(self, prompt, *, subject_image=None, **options) -> dict:
+    async def generate_video(
+        self,
+        prompt: str,
+        *,
+        subject_image: str | None = None,
+        model: str | None = None,
+        first_frame_image: str | None = None,
+        last_frame_image: str | None = None,
+        subject_reference: list[dict[str, str | list[str]]] | None = None,
+        callback_url: str | None = None,
+        reference_images: list[str] | None = None,
+        reference_videos: list[str] | None = None,
+        reference_audios: list[str] | None = None,
+        duration: int | None = None,
+        ratio: Literal["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
+        | None = None,
+        resolution: Literal["480P", "768P", "2K"] | None = None,
+    ) -> JsonObject:
         p = self._plugin
         _text(prompt, "prompt")
-        refs = options.pop("subject_reference", None)
-        first, last = options.get("first_frame_image"), options.get("last_frame_image")
-        if subject_image and refs:
+        if subject_image and subject_reference:
             raise ValueError("subject_image 与 subject_reference 不能同时使用")
-        _optional_texts(options, ("model", "ratio", "resolution", "callback_url"))
-        validate_reference_media(
-            options.get("reference_images"),
-            options.get("reference_videos"),
-            options.get("reference_audios"),
+        _optional_texts(
+            model=model, ratio=ratio, resolution=resolution, callback_url=callback_url
         )
-        options["model"], _ = p._video.resolve_generation_model(
-            options.get("model"), first, last, subject_image or refs
+        validate_reference_media(reference_images, reference_videos, reference_audios)
+        model, _ = p._video.resolve_generation_model(
+            model, first_frame_image, last_frame_image, subject_image or subject_reference
         )
-        for name in ("first_frame_image", "last_frame_image"):
-            if options.get(name):
-                options[name] = await self._resolve_image(options[name])
-        if options.get("reference_images"):
-            options["reference_images"] = [
-                await self._resolve_image(v) for v in options["reference_images"]
-            ]
-        for name in ("reference_videos", "reference_audios"):
-            for value in options.get(name) or []:
+        if first_frame_image:
+            first_frame_image = await self._resolve_image(first_frame_image)
+        if last_frame_image:
+            last_frame_image = await self._resolve_image(last_frame_image)
+        if reference_images:
+            reference_images = [await self._resolve_image(v) for v in reference_images]
+        for name, items in (("reference_videos", reference_videos), ("reference_audios", reference_audios)):
+            for value in items or []:
                 if not isinstance(value, str) or not (
                     is_url(value) or value.startswith("mm_file://")
                 ):
                     raise ValueError(f"{name} 仅支持 URL 或 mm_file:// ID")
         if subject_image:
-            refs = [
+            subject_reference = [
                 {
                     "type": "character",
                     "image": [await self._resolve_image(subject_image)],
                 }
             ]
-        elif refs:
-            refs = await self._image_refs(refs)
+        elif subject_reference:
+            subject_reference = await self._image_refs(subject_reference)
         self._check()
-        return await p._video.generate(prompt, subject_reference=refs, **options)
+        return await p._video.generate(
+            prompt,
+            model=model,
+            first_frame_image=first_frame_image,
+            last_frame_image=last_frame_image,
+            subject_reference=subject_reference,
+            callback_url=callback_url,
+            reference_images=reference_images,
+            reference_videos=reference_videos,
+            reference_audios=reference_audios,
+            duration=duration,
+            ratio=ratio,
+            resolution=resolution,
+        )
 
     @_business(open_key=True)
-    async def get_video_task(self, task_id, model=None) -> dict:
+    async def get_video_task(
+        self, task_id: str, model: str | None = None
+    ) -> JsonObject:
         _text(task_id, "task_id")
-        _optional_texts({"model": model}, ("model",))
+        _optional_texts(model=model)
         p = self._plugin
         return await p._video.get_task(task_id, model=model)
 
     @_business(open_key=True)
     async def wait_video_task(
-        self, task_id, *, poll_interval=None, timeout=None, model=None
-    ) -> dict:
+        self,
+        task_id: str,
+        *,
+        poll_interval: float | None = None,
+        timeout: float | None = None,
+        model: str | None = None,
+    ) -> JsonObject:
         _text(task_id, "task_id")
-        _optional_texts({"model": model}, ("model",))
+        _optional_texts(model=model)
         p = self._plugin
         interval = p._video_poll_interval if poll_interval is None else poll_interval
         deadline = p._video_timeout if timeout is None else timeout
@@ -363,7 +433,9 @@ class MiniMaxService:
         )
 
     @_business(open_key=True)
-    async def download_video(self, file_id, *, out=None, video_url=None) -> dict:
+    async def download_video(
+        self, file_id: str, *, out: str | None = None, video_url: str | None = None
+    ) -> JsonObject:
         p = self._plugin
         if not video_url:
             _text(file_id, "file_id")
@@ -383,17 +455,34 @@ class MiniMaxService:
         return {"ok": True, "file_path": saved}
 
     @_business(open_key=True)
-    async def synthesize_speech(self, text, **options) -> dict:
+    async def synthesize_speech(
+        self,
+        text: str,
+        *,
+        model: str | None = None,
+        voice: str | None = None,
+        speed: float | None = None,
+        volume: float | None = None,
+        pitch: float | None = None,
+        emotion: str | None = None,
+        text_normalization: bool = False,
+        latex_read: bool = False,
+        audio_format: Literal[
+            "mp3", "pcm", "flac", "wav", "pcmu_raw", "pcmu_wav", "opus"
+        ] = "mp3",
+        sample_rate: int = 32000,
+        bitrate: int = 128000,
+        channels: int = 1,
+        language: str | None = None,
+        subtitles: bool = False,
+        pronunciation: _Pronunciation | None = None,
+    ) -> JsonObject:
         _text(text, "text", max_length=10000)
         p = self._plugin
-        options["model"] = options.get("model") or p._default_speech_model or None
-        options["voice"] = (
-            options.get("voice")
-            or p._default_speech_voice
-            or "English_expressive_narrator"
-        )
-        _optional_texts(options, ("model", "voice", "emotion", "language"))
-        if options.get("audio_format", "mp3") not in (
+        model = model or p._default_speech_model or None
+        voice = voice or p._default_speech_voice or "English_expressive_narrator"
+        _optional_texts(model=model, voice=voice, emotion=emotion, language=language)
+        if audio_format not in (
             "mp3",
             "pcm",
             "flac",
@@ -403,40 +492,56 @@ class MiniMaxService:
             "opus",
         ):
             raise ValueError("audio_format 无效")
-        for name in ("text_normalization", "latex_read", "subtitles"):
-            if name in options and type(options[name]) is not bool:
+        for name, flag in (
+            ("text_normalization", text_normalization), ("latex_read", latex_read), ("subtitles", subtitles)
+        ):
+            if type(flag) is not bool:
                 raise ValueError(f"{name} 必须为布尔值")
-        for name in ("sample_rate", "bitrate", "channels"):
-            if name in options and (
-                type(options[name]) is not int or options[name] <= 0
-            ):
+        for name, number in (("sample_rate", sample_rate), ("bitrate", bitrate), ("channels", channels)):
+            if type(number) is not int or number <= 0:
                 raise ValueError(f"{name} 必须为正整数")
-        for name in ("speed", "volume", "pitch"):
-            value = options.get(name)
+        for name, value in (("speed", speed), ("volume", volume), ("pitch", pitch)):
             if value is not None and (
                 isinstance(value, bool)
                 or not isinstance(value, (int, float))
                 or not math.isfinite(value)
             ):
                 raise ValueError(f"{name} 必须为有限数值")
-        return await p._speech.synthesize(text, **options)
+        return await p._speech.synthesize(
+            text,
+            model=model,
+            voice=voice,
+            speed=speed,
+            volume=volume,
+            pitch=pitch,
+            emotion=emotion,
+            text_normalization=text_normalization,
+            latex_read=latex_read,
+            audio_format=audio_format,
+            sample_rate=sample_rate,
+            bitrate=bitrate,
+            channels=channels,
+            language=language,
+            subtitles=subtitles,
+            pronunciation=pronunciation,
+        )
 
     @_business(open_key=True)
-    async def list_voices(self) -> dict:
+    async def list_voices(self) -> JsonObject:
         return await self._plugin._speech.list_voices()
 
     @_business(open_key=True)
     async def transcribe(
         self,
-        file,
+        file: str,
         *,
-        model=None,
-        response_format="json",
-        language=None,
-        timestamp_level=None,
-        stream=False,
-        out=None,
-    ) -> dict:
+        model: str | None = None,
+        response_format: Literal["json", "verbose_json", "srt", "vtt"] = "json",
+        language: str | None = None,
+        timestamp_level: Literal["", "sentence", "word"] | None = None,
+        stream: bool = False,
+        out: str | None = None,
+    ) -> JsonObject:
         p = self._plugin
         options = TranscriptionOptions(
             model=model or p._transcription.default_model,
@@ -448,14 +553,17 @@ class MiniMaxService:
         return await p._transcription.run(file, options, out=out)
 
     @_business(open_key=True)
-    async def search(self, query) -> dict:
+    async def search(self, query: str) -> JsonObject:
         _text(query, "query")
         return await self._plugin._search.query(query)
 
     @_business(open_key=True)
     async def describe_image(
-        self, image=None, prompt="Describe the image.", file_id=None
-    ) -> dict:
+        self,
+        image: str | None = None,
+        prompt: str = "Describe the image.",
+        file_id: str | None = None,
+    ) -> JsonObject:
         p = self._plugin
         _text(prompt, "prompt")
         if image and file_id:
@@ -473,7 +581,7 @@ class MiniMaxService:
         )
 
     @_business(open_key=True)
-    async def get_quota(self) -> dict:
+    async def get_quota(self) -> JsonObject:
         p = self._plugin
         # Same configured keys as the Tool/command; never reveal keys in the result.
         keys = (
@@ -492,7 +600,9 @@ class MiniMaxService:
             await asyncio.gather(*requests, return_exceptions=True)
 
     @_business(open_key=True)
-    async def upload_file(self, file_path, purpose="retrieval") -> dict:
+    async def upload_file(
+        self, file_path: str, purpose: str = "retrieval"
+    ) -> JsonObject:
         p = self._plugin
         _text(file_path, "file_path")
         _text(purpose, "purpose")
@@ -504,11 +614,15 @@ class MiniMaxService:
         return await p._files.upload(str(path), purpose=purpose)
 
     @_business(open_key=True)
-    async def list_files(self) -> dict:
+    async def list_files(self) -> JsonObject:
         return await self._plugin._files.list()
 
     @_business(open_key=True)
-    async def delete_file(self, file_id) -> dict:
+    async def delete_file(self, file_id: str | int) -> JsonObject:
         if isinstance(file_id, bool) or not isinstance(file_id, (str, int)):
             raise ValueError("file_id 必须为数字")
         return await self._plugin._files.delete(file_id)
+
+
+if TYPE_CHECKING:
+    _protocol_check: MiniMaxProtocol = MiniMaxService(None, configured=False)

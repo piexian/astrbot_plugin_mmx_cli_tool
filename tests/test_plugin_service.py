@@ -253,7 +253,6 @@ class ServiceTests(OfflineAsyncTestCase):
             lambda: self.service.generate_image("cat", n=True),
             lambda: self.service.generate_image("cat", width=512),
             lambda: self.service.generate_image("cat", width=513, height=512),
-            lambda: self.service.generate_image("cat", endpoint="/arbitrary"),
             lambda: self.service.generate_video(
                 "cat", model="MiniMax-Hailuo-02", last_frame_image="https://example.com/x"
             ),
@@ -287,11 +286,11 @@ class ServiceTests(OfflineAsyncTestCase):
         )
         for call in calls:
             with self.subTest(call=call):
-                with self.assertRaises((ValueError, TypeError)):
+                with self.assertRaises(ValueError):
                     await call()
         self.assertEqual([], self.calls)
 
-    async def test_paths_symlinks_and_trusted_flags_rejected(self):
+    async def test_paths_and_symlinks_rejected(self):
         outside = self.root / "outside.mp3"
         outside.write_bytes(b"private")
         (self.plugin._plugin_data_dir / "link.mp3").symlink_to(outside)
@@ -316,8 +315,6 @@ class ServiceTests(OfflineAsyncTestCase):
                 await self.service.download_video("123", out=out)
         with self.assertRaises(ValueError):
             await self.service.transcribe("https://example.com/audio")
-        with self.assertRaises(TypeError):
-            await self.service.transcribe("audio.mp3", trusted_attachment=True)
         self.assertEqual([], self.calls)
 
     async def test_video_wait_timeout_never_generates_again(self):

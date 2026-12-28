@@ -261,6 +261,7 @@ def unregister_provider_adapter_type(owner: object | None = None) -> bool:
 class MiniMaxCodeProvider(ProviderAnthropic):
     """以 OAuth 登录态调用 MiniMax Code，并按对话与登录隔离 Mavis 会话。"""
 
+    _mmx_runtime_owner: object | None
     def __init__(
         self,
         provider_config: dict[str, Any] | None = None,

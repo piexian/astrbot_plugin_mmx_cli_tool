@@ -509,7 +509,7 @@ LLM 工具的 JSON 形态：
 网络输入：
 
 - 转写附件下载：仅下载平台解析出的附件 URL，不携带 MiniMax Key（使用独立的 httpx 客户端），限制 50 MB、60 秒并拒绝重定向；带用户名密码或缺少主机名的 URL 被拒绝；附件来源沿用平台的信任边界。转写的 `file` 不接受手写远端 URL。
-- 工具、指令和服务在付费前校验参数。工具 schema 由 `validate_tool_schema` 检查，服务按 `MiniMaxProtocol` 的签名拒绝未声明的参数。
+- 工具、指令和服务在付费前校验参数值。工具 schema 由 `validate_tool_schema` 检查。服务使用显式签名和 Pyright 检查契约兼容性，`_business` 不再在运行时绑定参数或保证拦截未知关键字、缺参。
 - 响应体解析有上限：SSE 单个事件不超过 1 MiB，转写流累计文本不超过 2 MiB。
 
 ## 12. 测试
@@ -546,7 +546,7 @@ python -B -m unittest discover -s tests -p native_background.py -v
 2. 工具：在 `registered` 里按 `name` 找到实例，`json.loads(await tool.call(None, **kwargs))`；同时断言 `tool.parameters` 不含 `default`、`oneOf`；新增或删除工具要同步 `tests/test_plugin_wiring.py` 里的注册数量。管理员工具读取 `context.context.event.is_admin()`，需要自己构造这样的 `context`。
 3. 测试一律不得访问网络：所有出站请求走 `MockTransport` 或 `AsyncMock`；涉及密钥的测试按 `LoginKeyTestCase` 的方式断言日志里没有密钥。
 
-lint：ruff 不是 CI 门禁，仓库里也没有 ruff 配置。2026-11-04 用 ruff 0.15.20 的默认规则运行 `ruff check` 没有告警；`ruff format --check` 会改动 62 个文件中的 35 个，说明现有代码并非 ruff format 风格，不要为风格偏好全库格式化。
+测试通过后，CI 安装 `tests/requirements-static.txt` 中的真实宿主和 SDK，运行 `pyright`（1.1.411，basic）和 `ruff check main.py service_protocol.py mmx tools`（0.15.13）。TID251 拦截 logging、loguru 和 AstrBot LogManager 等入口的直接导入或调用（含别名），不检查自定义变量赋值。`mmx/runtime_logs.py` 仅豁免接收日志记录所需的 logging 导入。
 
 ## 13. 提交、PR 与发布约定
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from types import EllipsisType
+from typing import Literal, Required, TypedDict, cast
 
 from .utils import split_command_tokens
 from .apis.transcription import DEFAULT_TRANSCRIPTION_MODEL, TranscriptionOptions
@@ -19,7 +20,7 @@ class ImageCommandArgs:
     prompt: str
     model: str | None = None
     aspect_ratio: str | None = None
-    resolution: str | None = None
+    resolution: Literal["1K", "2K", "4K"] | None = None
     n: int = 1
     seed: int | None = None
     width: int | None = None
@@ -29,8 +30,8 @@ class ImageCommandArgs:
     subject_ref: str | None = None
     reference_images: list[str] | EllipsisType = ...
     size: str | None = None
-    area: str | None = None
-    response_format: str = "url"
+    area: Literal["1K", "2K", "4K"] | None = None
+    response_format: Literal["url", "base64"] = "url"
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,76 @@ class FileCommandArgs:
     file_id: str | None = None
 
 
+class _ImageValues(TypedDict, total=False):
+    prompt: Required[str]
+    model: str
+    aspect_ratio: str
+    resolution: Literal["1K", "2K", "4K"]
+    n: int
+    seed: int
+    width: int
+    height: int
+    prompt_optimizer: bool
+    aigc_watermark: bool
+    subject_ref: str
+    reference_images: list[str]
+    size: str
+    area: Literal["1K", "2K", "4K"]
+    response_format: Literal["url", "base64"]
+
+
+class _SpeechValues(TypedDict, total=False):
+    text: Required[str]
+    model: str
+    voice: str
+    speed: float
+    volume: float
+    pitch: float
+    emotion: str
+    text_normalization: bool
+    latex_read: bool
+    audio_format: str
+    sample_rate: int
+    bitrate: int
+    channels: int
+    language: str
+    subtitles: bool
+    pronunciation: tuple[str, ...]
+
+
+class _TranscribeValues(TypedDict, total=False):
+    file: str
+    model: str
+    response_format: str
+    language: str
+    timestamp_level: str
+    stream: bool
+    out: str
+
+
+class _VideoValues(TypedDict, total=False):
+    prompt: Required[str]
+    model: str
+    first_frame: str
+    last_frame: str
+    subject_image: str
+    callback_url: str
+    no_wait: bool
+    poll_interval: int
+    duration: int
+    ratio: str
+    resolution: str
+
+
+class _ImageSearchValues(TypedDict, total=False):
+    n: int
+
+
+class _MusicValues(TypedDict, total=False):
+    lyrics: str
+    audio_format: str
+
+
 def parse_image_command(raw: str) -> ImageCommandArgs:
     values, positional = _parse_cli_args(
         raw,
@@ -133,7 +204,7 @@ def parse_image_command(raw: str) -> ImageCommandArgs:
     _coerce_ints(values, ("n", "seed", "width", "height"))
     if "subject_ref" in values and "reference_images" in values:
         raise DirectCommandError("--subject-ref 和 --reference-image 不能同时使用")
-    return ImageCommandArgs(**values)
+    return ImageCommandArgs(**cast(_ImageValues, values))
 
 
 def parse_speech_command(raw: str) -> SpeechCommandArgs:
@@ -182,7 +253,7 @@ def parse_speech_command(raw: str) -> SpeechCommandArgs:
             values["pronunciation"] = tuple(str(v) for v in raw_pronunciation if v)
         elif raw_pronunciation:
             values["pronunciation"] = (str(raw_pronunciation),)
-    args = SpeechCommandArgs(**values)
+    args = SpeechCommandArgs(**cast(_SpeechValues, values))
     if args.audio_format not in {
         "mp3",
         "pcm",
@@ -212,7 +283,7 @@ def parse_transcription_command(raw: str) -> TranscribeCommandArgs:
         if "file" in values:
             raise DirectCommandError("请仅使用 --file 或位置参数指定一个音频文件")
         values["file"] = " ".join(positional)
-    args = TranscribeCommandArgs(**values)
+    args = TranscribeCommandArgs(**cast(_TranscribeValues, values))
     try:
         TranscriptionOptions(
             model=args.model or DEFAULT_TRANSCRIPTION_MODEL,
@@ -332,7 +403,7 @@ def parse_video_command(raw: str) -> VideoCommandArgs:
         raise DirectCommandError(_video_usage())
     values["prompt"] = prompt
     _coerce_ints(values, ("poll_interval", "duration"))
-    args = VideoCommandArgs(**values)
+    args = VideoCommandArgs(**cast(_VideoValues, values))
     if args.subject_image and (args.first_frame or args.last_frame):
         raise DirectCommandError(
             "--subject-image 不能与 --first-frame/--last-frame 同时使用"
@@ -504,7 +575,7 @@ def parse_image_search_command(raw: str) -> ImageSearchCommandArgs:
     if not query:
         raise DirectCommandError("用法: /mmx search-image <关键词> [--n 数量]")
     _coerce_ints(values, ("n",))
-    args = ImageSearchCommandArgs(query=query, **values)
+    args = ImageSearchCommandArgs(query=query, **cast(_ImageSearchValues, values))
     if args.n < 1 or args.n > 5:
         raise DirectCommandError("--n 必须在 1 到 5 之间")
     return args
@@ -524,7 +595,7 @@ def parse_music_command(raw: str) -> MusicCommandArgs:
     prompt = " ".join(positional).strip()
     if not prompt:
         raise DirectCommandError("用法: /mmx music <提示词> [--lyrics 歌词] [--format mp3]")
-    args = MusicCommandArgs(prompt=prompt, **values)
+    args = MusicCommandArgs(prompt=prompt, **cast(_MusicValues, values))
     if args.audio_format not in {"mp3", "wav"}:
         raise DirectCommandError("--format 只支持 mp3 或 wav")
     return args

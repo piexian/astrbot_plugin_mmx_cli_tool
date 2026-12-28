@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import json
-import logging
+import logging  # noqa: TID251 - 仅使用 Handler、LogRecord 和日志级别常量。
 import re
 import time
 import traceback

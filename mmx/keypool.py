@@ -6,7 +6,7 @@ import asyncio
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from .quota_usage import resolve_quota_model, summarize_keypool_quota
 
@@ -241,7 +241,7 @@ class KeyPool:
                 for m in model_remains:
                     name = m.get("model_name", "unknown")
                     quota = summarize_keypool_quota(m)
-                    remaining = quota.get("remaining", -1)
+                    remaining = cast(int, quota["remaining"])
                     new_quotas[name] = quota
                     if remaining == -1 or remaining > 0:
                         all_zero = False

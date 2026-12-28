@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import importlib
 import logging
@@ -17,68 +16,6 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
-def _is_logger_name(name: str) -> bool:
-    normalized = name.lower()
-    return normalized in {"log", "logger"} or normalized.endswith(("logger", "_log"))
-
-
-def validate_runtime_loggers(root: Path):
-    """运行时代码的 logger 只能来自唯一白名单入口。"""
-    files = [root / "main.py"]
-    for directory in ("mmx", "tools"):
-        files.extend(sorted((root / directory).rglob("*.py")))
-
-    for path in files:
-        if not path.is_file():
-            continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        allowed = any(
-            isinstance(node, ast.ImportFrom)
-            and node.module == "astrbot.api"
-            and any(
-                alias.name == "logger" and alias.asname is None
-                for alias in node.names
-            )
-            for node in ast.walk(tree)
-        )
-
-        for node in ast.walk(tree):
-            invalid = False
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                for alias in node.names:
-                    if not _is_logger_name(alias.name) and not _is_logger_name(
-                        alias.asname or ""
-                    ):
-                        continue
-                    if (
-                        isinstance(node, ast.ImportFrom)
-                        and node.module == "astrbot.api"
-                        and alias.name == "logger"
-                        and alias.asname is None
-                    ):
-                        continue
-                    invalid = True
-                    break
-            elif isinstance(node, ast.Name) and _is_logger_name(node.id):
-                invalid = isinstance(node.ctx, ast.Store) or not allowed
-            elif isinstance(node, ast.Attribute) and _is_logger_name(node.attr):
-                invalid = True
-            elif isinstance(node, ast.arg) and _is_logger_name(node.arg):
-                invalid = True
-            elif isinstance(
-                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-            ) and _is_logger_name(node.name):
-                invalid = True
-
-            if invalid:
-                relative = path.relative_to(root)
-                raise AssertionError(
-                    f"{relative}:{node.lineno} logger 入口不在白名单；"
-                    "只允许 from astrbot.api import logger"
-                )
-
-
-validate_runtime_loggers(Path(__file__).resolve().parents[1])
 test_logger = logging.getLogger("mmx-test")
 
 
