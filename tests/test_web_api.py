@@ -15,7 +15,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from support import Event, FakeAstrBotConfig, UploadFile, WebApiContext, plugin_modules, web_request
 
@@ -309,7 +308,7 @@ class WebApiTests(OfflineAsyncTestCase):
 
     async def test_oauth_start_poll_and_logout(self):
         import httpx
-        from test_keypool import swap_transport
+        from tests.http_helpers import swap_transport
 
         auth = DeviceAuthInfo(
             device_code="device-code",

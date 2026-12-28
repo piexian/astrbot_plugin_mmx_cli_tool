@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import sys
 import time
-import unittest
 
 from tests.offline import OfflineAsyncTestCase, OfflineTestCase
-from pathlib import Path
 from unittest.mock import AsyncMock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tests.http_helpers import swap_transport
 
 import httpx
 
@@ -49,14 +46,6 @@ def quota_fetcher(quotas: dict[str, dict[str, int]], calls: list[str] | None = N
         }
 
     return fetch
-
-
-async def swap_transport(client: MiniMaxClient, response: httpx.Response) -> None:
-    """换掉客户端底层传输层，避免测试发真实请求。"""
-    await client._client.aclose()
-    client._client = httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: response)
-    )
 
 
 class ResolveQuotaModelTests(OfflineTestCase):

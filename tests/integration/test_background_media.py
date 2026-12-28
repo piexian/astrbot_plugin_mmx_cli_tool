@@ -3,61 +3,66 @@
 import asyncio
 import json
 import os
-import subprocess
-import sys
-import tempfile
-import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from tests.offline import OfflineAsyncTestCase
+from tests.integration.host import ROOT, HostCase, new_context
+from astrbot.core import db_helper, sp
+from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+from astrbot.core.db.po import Attachment, PlatformMessageHistory, Preference
+from astrbot.core.platform.sources.webchat.webchat_adapter import WebChatAdapter
+from astrbot.core.platform.sources.webchat.webchat_queue_mgr import webchat_queue_mgr
+from astrbot.core.star.star import StarMetadata, star_map
+from astrbot.core.star.star_handler import EventType, star_handlers_registry
+from astrbot.core.utils.active_event_registry import active_event_registry
+from astrbot_plugin_mmx_cli_tool.main import Main
 
 # 三帧 MPEG-1 Layer III 静音音频，128 kbit/s、44.1 kHz。
 MP3 = (b"\xff\xfb\x90\x00" + bytes(413)) * 3
 
 
-class NativeBackgroundTests(unittest.TestCase):
-    def test_chat_media(self):
-        checkout = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory() as root:
-            env = {
-                **os.environ, "ASTRBOT_ROOT": root, "ASTRBOT_RELOAD": "0", "HOME": root, "USERPROFILE": root,
-                "ASTRBOT_DISABLE_METRICS": "1",
-                "PYTHONPATH": os.pathsep.join([str(checkout.parent), *(os.path.abspath(p) for p in sys.path)]),
-            }
-            cases = [f"HostChecks.{name}" for name in dir(HostChecks) if name.startswith("check_")]
-            subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "-v", *cases], cwd=root, env=env, check=True, timeout=90)
+class HostChecks(HostCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if not Path(db_helper.db_path).resolve().is_relative_to(ROOT):
+            raise RuntimeError("宿主测试数据库必须在临时目录内")
+        cls.db = db_helper
+        cls.addClassCleanup(lambda: asyncio.run(cls._close_database()))
+        asyncio.run(cls.db.initialize())
+        asyncio.run(sp.initialize())
+        cls.adapter = WebChatAdapter({}, {}, asyncio.Queue())
+        cls.context = new_context(platforms=[cls.adapter])
 
+    @classmethod
+    async def _close_database(cls):
+        try:
+            await sp.close()
+        finally:
+            await cls.db.engine.dispose()
 
-class HostChecks(OfflineAsyncTestCase):
+    async def _reset_database(self):
+        await sp.flush()
+        async with self.db.engine.begin() as conn:
+            for model in (PlatformMessageHistory, Attachment, Preference):
+                await conn.execute(model.__table__.delete())
+        sp.invalidate_cache()
+        for request_id in list(webchat_queue_mgr.back_queues):
+            webchat_queue_mgr.remove_back_queue(request_id)
+
     async def asyncSetUp(self):
-        from astrbot.api.star import Context
-        from astrbot.core import db_helper, sp
-        from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
-        from astrbot.core.platform.sources.webchat.webchat_adapter import WebChatAdapter
-        from astrbot.core.provider.func_tool_manager import FunctionToolManager
-        from astrbot.core.star.star import StarMetadata, star_map
-        from astrbot.core.star.star_handler import EventType, star_handlers_registry
-        from astrbot.core.utils.active_event_registry import active_event_registry
-        from astrbot_plugin_mmx_cli_tool.main import Main
-
-        await db_helper.initialize()
-        self.db = db_helper
-        self.addAsyncCleanup(db_helper.engine.dispose)
-        self.addAsyncCleanup(sp.close)
-        self.manager = FunctionToolManager()
-        self.adapter = WebChatAdapter({}, {}, asyncio.Queue())
-        self.context = Context(
-            event_queue=asyncio.Queue(), config={}, db=db_helper,
-            provider_manager=SimpleNamespace(llm_tools=self.manager, provider_insts=[], inst_map={}),
-            platform_manager=SimpleNamespace(platform_insts=[self.adapter]),
-            astrbot_config_mgr=SimpleNamespace(get_conf=lambda umo: {}),
-            conversation_manager=None, message_history_manager=None, persona_manager=None,
-            knowledge_base_manager=None, cron_manager=None,
-        )
+        self.addAsyncCleanup(self._reset_database)
+        attachments = self.root / "data/attachments"
+        attachments.mkdir(parents=True)
+        self.enterContext(patch.object(self.adapter, "attachments_dir", attachments))
+        self.enterContext(patch(
+            "astrbot.core.platform.sources.webchat.webchat_event.attachments_dir", str(attachments)
+        ))
+        self.manager = self.context.provider_manager.llm_tools
+        self.addCleanup(self.manager.func_list.clear)
+        self.addCleanup(self.context.registered_web_apis.clear)
         self.requests = []
         self.entered = asyncio.Queue()
         self.pause_prefix = None
@@ -147,7 +152,7 @@ class HostChecks(OfflineAsyncTestCase):
         self.assertEqual(1, len(results))
         return results[0].content[0].text
 
-    async def check_permissions(self):
+    async def test_permissions(self):
         from astrbot.api import FunctionTool
         from astrbot.core import sp
         from astrbot.core.resource_settings import SETTINGS_SCOPE, tool_ref
@@ -183,9 +188,9 @@ class HostChecks(OfflineAsyncTestCase):
             self.assertIn("Permission denied", self.wake.await_args.kwargs["tool_result"][1].content[0].text)
             self.assertEqual([], self.requests)
         finally:
-            await sp.put_async(SETTINGS_SCOPE, "global", tool_ref(guarded).key, {"permission": "member"})
+            await sp.remove_async(SETTINGS_SCOPE, "global", tool_ref(guarded).key)
 
-    async def check_interleaved_tools(self):
+    async def test_interleaved_tools(self):
         a, b = (self.agent(self.event(cid)) for cid in ("a", "b"))
         self.assertIsNot(a.tools.get_tool(self.original.name), b.tools.get_tool(self.original.name))
         await self.plugin.mark_background_media(a.context.event, self.original, {"noWait": True})
@@ -249,7 +254,7 @@ class HostChecks(OfflineAsyncTestCase):
         self.assertIn("noWait 必须为布尔值", error["error"])
         self.assertEqual([], self.requests)
 
-    async def check_music_and_agent_cancellation(self):
+    async def test_music_and_agent_cancellation(self):
         run = self.agent(self.event("music"))
         args = {"prompt": "music"}
         ack = await self.execute(run, await self.mark(run, args, "mmx_generate_music"), args)
@@ -285,7 +290,7 @@ class HostChecks(OfflineAsyncTestCase):
         with event_context(event):
             return [r async for r in getattr(self.plugin, f"mmx_{kind}")(event)]
 
-    async def check_command_delivery(self):
+    async def test_command_delivery(self):
         from astrbot.core.message.components import Image
         from astrbot.core.platform.sources.webchat.webchat_queue_mgr import webchat_queue_mgr as queues
 
@@ -359,7 +364,7 @@ class HostChecks(OfflineAsyncTestCase):
         self.assertEqual(6, self.register.call_count)
         self.wake.assert_not_awaited()
 
-    async def check_reply_only_platform(self):
+    async def test_reply_only_platform(self):
         from astrbot.api.event import AstrMessageEvent
         from astrbot.core.message.components import Video
         from astrbot.core.platform import PlatformMetadata
@@ -378,7 +383,7 @@ class HostChecks(OfflineAsyncTestCase):
         self.assertEqual(b"/reply.mp4", Path(video.file).read_bytes())
         self.assertEqual(1, sum(r.method == "POST" for r in self.requests))
 
-    async def check_stop_and_unload(self):
+    async def test_stop_and_unload(self):
         self.release.clear()
         stopped = self.event("stopped", "mmx music stopped")
         self.registry.get_background_stop_signal(stopped).set()
@@ -408,7 +413,3 @@ class HostChecks(OfflineAsyncTestCase):
         for cid in ("active", "queued"):
             self.assertEqual([], await self.db.get_platform_message_history("webchat", cid))
         self.wake.assert_not_awaited()
-
-
-if __name__ == "__main__":
-    unittest.main()

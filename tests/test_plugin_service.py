@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from support import WebApiContext, plugin_modules
-from test_keypool import swap_transport
+from tests.http_helpers import swap_transport
 
 
 class ServiceTests(OfflineAsyncTestCase):

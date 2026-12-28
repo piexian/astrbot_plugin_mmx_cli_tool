@@ -2,17 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
-import unittest
 
 from tests.offline import OfflineAsyncTestCase
 from email.parser import BytesParser
-from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tests.http_helpers import Chunks
 
 from astrbot_plugin_mmx_cli_tool.mmx.apis.transcription import (  # noqa: E402
     SpeechToTextAPI, TranscriptionOptions, validate_audio_size,
@@ -23,29 +20,6 @@ from astrbot_plugin_mmx_cli_tool.mmx.errors import ErrorCategory, MiniMaxError  
 
 def event(index=0, delta="", finish=False, **extra):
     return ("data: " + json.dumps({"index": index, "delta": delta, "finish": finish, **extra}) + "\n\n").encode()
-
-
-class Chunks(httpx.AsyncByteStream):
-    def __init__(self, *chunks):
-        self.chunks = chunks
-        self.reads = 0
-        self.closed = False
-        self.started = asyncio.Event()
-        self.block = asyncio.Event()
-
-    async def __aiter__(self):
-        self.started.set()
-        for chunk in self.chunks:
-            self.reads += 1
-            if chunk is None:
-                await self.block.wait()
-            elif isinstance(chunk, Exception):
-                raise chunk
-            else:
-                yield chunk
-
-    async def aclose(self):
-        self.closed = True
 
 
 class TranscriptionAPITests(OfflineAsyncTestCase):

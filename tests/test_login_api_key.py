@@ -16,10 +16,9 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from support import Event, plugin_modules, provider_stubs  # noqa: E402
-from test_keypool import swap_transport  # noqa: E402
+from tests.http_helpers import swap_transport
 from test_llm_provider import make_fake_context  # noqa: E402
 
 from astrbot_plugin_mmx_cli_tool.mmx.errors import (  # noqa: E402

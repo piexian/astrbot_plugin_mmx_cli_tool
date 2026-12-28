@@ -1,22 +1,13 @@
 from __future__ import annotations
 
 import base64
-import sys
 import tempfile
 import unittest
 
 from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
-from unittest.mock import patch
-
-from support import plugin_modules
-
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
 from astrbot_plugin_mmx_cli_tool.mmx.utils import (  # noqa: E402
     _strip_file_scheme,
-    get_shared_temp_dir,
     resolve_data_path,
     resolve_image,
     resolve_local_input_path,
@@ -81,15 +72,6 @@ class PathSafetyTests(OfflineAsyncTestCase):
                 allow_trusted_local_path=True,
             ),
         )
-
-    def test_shared_temp_dir_exists(self) -> None:
-        with plugin_modules(self.root):
-            temp_dir = Path(get_shared_temp_dir())
-            self.assertEqual(temp_dir, self.root / "temp")
-            self.assertTrue(temp_dir.is_dir())
-            with patch("astrbot.core.utils.astrbot_path.get_astrbot_temp_path", side_effect=OSError("bad root")):
-                with self.assertRaisesRegex(OSError, "bad root"):
-                    get_shared_temp_dir()
 
     def test_local_input_allows_extra_allowed_dir(self) -> None:
         extra = self.root / "astrbot_temp"

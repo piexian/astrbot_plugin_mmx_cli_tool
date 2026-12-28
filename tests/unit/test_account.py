@@ -6,13 +6,10 @@
 from __future__ import annotations
 
 import json
-import sys
 import unittest
 
 from tests.offline import OfflineAsyncTestCase, OfflineTestCase
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import httpx
 

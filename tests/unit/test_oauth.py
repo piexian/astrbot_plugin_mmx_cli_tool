@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import time
-import sys
 import tempfile
 import unittest
 
@@ -18,7 +17,6 @@ from urllib.parse import parse_qs
 
 import httpx
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from astrbot_plugin_mmx_cli_tool.mmx.oauth import (
     ApiKeyStore,

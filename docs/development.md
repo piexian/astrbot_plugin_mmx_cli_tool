@@ -516,7 +516,7 @@ LLM 工具的 JSON 形态：
 
 离线测试只允许连接回环地址。出站 HTTP 请求使用 `httpx.MockTransport`，后台任务即使捕获了外网异常，测试类清理时也会报错。
 
-运行：`python -B -m unittest discover -s tests -p 'test_*.py'`（加 `-v` 看明细）。离线测试不需要 AstrBot 和 API Key。`tests/support.py` 把仓库目录的上一级加入 `sys.path`，测试以 `astrbot_plugin_mmx_cli_tool.main` 的包名导入，所以仓库目录名必须是 `astrbot_plugin_mmx_cli_tool`。
+纯测试：`python -B -m unittest discover -s tests/unit -p 'test_*.py'`，只需 httpx 0.28.1。迁移中的离线测试运行 `python -B -m unittest discover -s tests -p 'test_*.py'`。仓库目录名须为 `astrbot_plugin_mmx_cli_tool`。
 
 CI（`.github/workflows/tests.yml`）：
 
@@ -535,10 +535,10 @@ CI（`.github/workflows/tests.yml`）：
 ```bash
 python -B -m unittest discover -s tests -p native_discovery.py -v
 python -B -m unittest discover -s tests -p native_llm_payload.py -v
-python -B -m unittest discover -s tests -p native_background.py -v
+python -B -m unittest discover -s tests/integration -p 'test_*.py' -v
 ```
 
-三个测试进程分别检查原生服务的发布与重载、Anthropic SDK 实际发出的 JSON，以及聊天媒体的权限、后台执行和 WebChat 回送。媒体测试还覆盖停止和卸载。
+宿主测试检查原生服务、SDK 出站 JSON、媒体权限、停止和回送。集成测试在进程内共享临时数据库，按用例清理偏好、历史与附件。
 
 给新指令或工具写测试：
 

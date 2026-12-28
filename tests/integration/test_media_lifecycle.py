@@ -2,34 +2,26 @@
 
 import asyncio
 import json
-import tempfile
-import unittest
-
-from tests.offline import OfflineAsyncTestCase
 from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from support import Event, MediaCommandEvent, WebApiContext, plugin_modules
+from tests.integration.host import HostCase, delivery, event, main, new_context
 
 
-class BackgroundMediaTests(OfflineAsyncTestCase):
-    def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.main, _ = self.enterContext(plugin_modules(root))
-
+class BackgroundMediaTests(HostCase):
     def plugin(self, **config):
-        plugin = self.main.Main(
-            WebApiContext(), {"auto_create_provider_source": False, **config}
+        plugin = main.Main(
+            new_context(), {"auto_create_provider_source": False, **config}
         )
         self.addAsyncCleanup(plugin.terminate)
         return plugin
 
     async def test_unload_drains_media_and_rejects_stale_tools(self):
         plugin = self.plugin()
-        tools = {tool.name: tool for tool in plugin.context.llm_tools}
+        tools = {tool.name: tool for tool in plugin.context.provider_manager.llm_tools.func_list}
         calls = {
             "mmx_generate_image": {"prompt": "image"},
             "mmx_generate_music": {"prompt": "music"},
@@ -74,7 +66,7 @@ class BackgroundMediaTests(OfflineAsyncTestCase):
         other._image.generate = other_image
         image = next(
             tool
-            for tool in other.context.llm_tools
+            for tool in other.context.provider_manager.llm_tools.func_list
             if tool.name == "mmx_generate_image"
         )
         unrelated = asyncio.create_task(image.call(context, prompt="other"))
@@ -121,7 +113,7 @@ class BackgroundMediaTests(OfflineAsyncTestCase):
 
         plugin._auto_signin_loop = partial(worker, 0)
         plugin._key_quota_loop = partial(worker, 1)
-        await plugin.initialize()
+        await self.initialize(plugin)
         workers = plugin._auto_signin_task, plugin._key_quota_task
         try:
             async with asyncio.timeout(5):
@@ -143,13 +135,17 @@ class BackgroundMediaTests(OfflineAsyncTestCase):
     async def test_logout_or_unload_invalidates_pending_authorization_and_joins_poll(
         self,
     ):
+        from astrbot.api.web import PluginRequest, bind_request_context
+        from starlette.requests import Request
         from astrbot_plugin_mmx_cli_tool.mmx.oauth import DeviceAuthInfo, OAuthToken
 
+        request = Request({"type": "http", "path": "/oauth/start", "method": "POST", "headers": [], "query_string": b""})
+        self.enterContext(bind_request_context(PluginRequest(request, username="tester")))
         auth = DeviceAuthInfo("device", "code", "verifier", "local", "local", 600)
         for action in ("chat_logout", "web_logout", "unload"):
             with self.subTest(action=action):
                 plugin = self.plugin()
-                await plugin.initialize()
+                await self.initialize(plugin)
                 web = plugin._web_api
                 poll_entered, poll_cancelled, release = (
                     asyncio.Event(),
@@ -173,7 +169,7 @@ class BackgroundMediaTests(OfflineAsyncTestCase):
                     return auth
 
                 async def logout_command():
-                    return [reply async for reply in plugin.mmx_logout(Event())]
+                    return [reply async for reply in plugin.mmx_logout(event())]
 
                 plugin._oauth.start_device_authorization = AsyncMock(return_value=auth)
                 plugin._oauth.poll_device_token = AsyncMock(side_effect=late_token)
@@ -209,7 +205,7 @@ class BackgroundMediaTests(OfflineAsyncTestCase):
 
     async def test_concurrent_audio_files_preserve_each_calls_bytes(self):
         plugin = self.plugin()
-        tools = {t.name: t for t in plugin.context.llm_tools}
+        tools = {t.name: t for t in plugin.context.provider_manager.llm_tools.func_list}
 
         async def audio(prompt, *args):
             return {"output_url": f"https://media.example/{prompt}"}
@@ -229,13 +225,12 @@ class BackgroundMediaTests(OfflineAsyncTestCase):
         async def generate(kind, label, command):
             if command:
                 method = getattr(plugin, f"mmx_{kind}")
-                event = MediaCommandEvent(f"mmx {kind} {label}")
-                replies = [r async for r in method(event)]
+                source = event(f"mmx {kind} {label}")
+                replies = [r async for r in method(source)]
                 if kind == "music":
                     self.assertEqual(1, len(replies))
-                    await event.background_task
-                    replies = event.sent
-                return Path(replies[-1][0].file)
+                    replies = [await delivery(source)]
+                return Path(replies[-1].chain[0].file)
             name = {
                 "music": "mmx_generate_music",
                 "sfx": "mmx_generate_sound_effect",

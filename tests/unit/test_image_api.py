@@ -3,21 +3,18 @@
 from __future__ import annotations
 
 import json
-import sys
 import unittest
 
 from tests.offline import OfflineAsyncTestCase
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 import httpx
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from mmx.apis.image import ImageAPI
-from mmx.client import MiniMaxClient
-from mmx.errors import MiniMaxError
-from mmx.matrix import MatrixAPI
+from astrbot_plugin_mmx_cli_tool.mmx.apis.image import ImageAPI
+from astrbot_plugin_mmx_cli_tool.mmx.client import MiniMaxClient
+from astrbot_plugin_mmx_cli_tool.mmx.errors import MiniMaxError
+from astrbot_plugin_mmx_cli_tool.mmx.matrix import MatrixAPI
 
 
 def _enabled(value: bool):
