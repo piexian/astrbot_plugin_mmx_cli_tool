@@ -195,7 +195,13 @@ class DiscoveryTests(OfflineAsyncTestCase):
         handle = await registry.require(*ids, timeout=0)
         self.assertIs(consumer.minimax, handle)
         methods = [name for name, fn in vars(MiniMaxProtocol).items() if inspect.iscoroutinefunction(fn)]
-        self.assertEqual(21, len(methods))
+        self.assertCountEqual(methods, {
+            "get_status", "capabilities", "wait_ready", "generate_image", "search_images",
+            "reverse_search_image", "generate_video", "get_video_task", "wait_video_task",
+            "download_video", "synthesize_speech", "list_voices", "transcribe", "generate_music",
+            "generate_sound_effect", "search", "describe_image", "get_quota", "upload_file",
+            "list_files", "delete_file",
+        })
         self.assertTrue(all(inspect.iscoroutinefunction(getattr(handle, name)) for name in methods))
         for name in ("_plugin", "_client", "_token_store", "_begin_close", "resolve_image_url"):
             self.assertFalse(hasattr(handle, name))

@@ -10,10 +10,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+
+from tests.offline import OfflineAsyncTestCase
 from test_llm_provider import catalog_transport, public_catalog
 
 
-class NativePayloadTests(unittest.IsolatedAsyncioTestCase):
+class NativePayloadTests(OfflineAsyncTestCase):
     def test_per_call_model_and_region_on_wire(self):
         # Windows 上要等宿主进程释放 SQLite 句柄，才能删除临时目录。
         with tempfile.TemporaryDirectory() as root:

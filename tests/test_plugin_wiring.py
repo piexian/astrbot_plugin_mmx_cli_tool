@@ -63,8 +63,23 @@ class PluginWiringTests(OfflineAsyncTestCase):
         self.assertEqual("59秒", summary["current_reset"])
         self.assertEqual("12小时额度", summary["current_window"])
 
+    def test_registered_tool_names_and_schemas(self):
+        names = {
+            "mmx_generate_image", "mmx_search_images", "mmx_image_reverse_search",
+            "mmx_generate_music", "mmx_generate_sound_effect", "mmx_generate_video",
+            "mmx_video_task_get", "mmx_video_task_wait", "mmx_video_download",
+            "mmx_speech_synthesize", "mmx_speech_voices", "mmx_speech_transcribe",
+            "mmx_check_quota", "mmx_web_search", "mmx_describe_image",
+            "mmx_file_list", "mmx_file_upload", "mmx_file_delete",
+        }
+        self.assertCountEqual(names, [tool.name for tool in self.registered])
+        for tool in self.registered:
+            with self.subTest(tool=tool.name):
+                schema = json.dumps(tool.parameters)
+                self.assertNotIn('"default":', schema)
+                self.assertNotIn('"oneOf":', schema)
+
     async def test_transcription_registration_and_command_aliases(self):
-        self.assertEqual(18, len(self.registered))
         for action in ("transcribe", "recognize"):
             results = [r async for r in self.plugin.mmx_speech(Event(f"/mmx speech {action} --file audio.mp3"))]
             self.assertEqual(["转写结果"], results)
@@ -77,8 +92,6 @@ class PluginWiringTests(OfflineAsyncTestCase):
         options = self.plugin._transcription._api.transcribe.call_args.args[2]
         self.assertEqual("zh", options.language)
         self.assertTrue(options.stream)
-        self.assertNotIn('"default":', json.dumps(tool.parameters))
-        self.assertNotIn('"oneOf":', json.dumps(tool.parameters))
         self.assertNotIn("required", tool.parameters)
 
     async def test_current_and_quoted_audio_are_resolved(self):

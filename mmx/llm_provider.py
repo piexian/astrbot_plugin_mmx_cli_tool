@@ -28,6 +28,7 @@ from astrbot.core.provider.sources.anthropic_source import ProviderAnthropic
 from . import model_catalog
 from .endpoints import MATRIX_BASES
 from .errors import ErrorCategory, MiniMaxError
+from .llm_payload import ModelBody
 
 if TYPE_CHECKING:
     from astrbot.core.provider.entities import ProviderMetaData
@@ -55,12 +56,6 @@ API_KEY_NOTICE = "此处无需 API Key：令牌由插件 /mmx login 的 OAuth �
 _AGENT_ID = "main"
 MODELS = DEFAULT_MODELS
 
-_EFFORT_LEVELS = ("default", *model_catalog.NAMED_EFFORTS)
-_M4_MODEL = "minimax-m4"
-_DEEPSEEK_FLASH_MODEL = "deepseek-flash"
-_CATALOG_EFFORT_MODELS = frozenset({_M4_MODEL, _DEEPSEEK_FLASH_MODEL})
-_EFFORT_MODEL = "minimax-m3.1-flash"
-_SWITCH_MODEL = "minimax-m3"
 LLM_PATH_PREFIX = "/mavis/api/v1/llm"
 _TRANSPORT_HEADER_NAMES = frozenset(
     {"accept-encoding", "connection", "content-length", "host"}
@@ -543,137 +538,31 @@ class MiniMaxCodeProvider(ProviderAnthropic):
         return str(model).strip().lower()
 
     def _configure_model_body(self, model: str) -> None:
-        """分离托管模型的推理字段，防止 SDK 在最后合并 extra_body 时覆盖它们。"""
-        self._body_model = model
-        extra = self._raw_extra_body.copy()
-        self.provider_config["custom_extra_body"] = extra
-        self._legacy_effort = ""
-        self._explicit_output_config: dict[str, Any] | None = None
-        self._explicit_thinking: dict[str, Any] | None = None
-        if model not in _CATALOG_EFFORT_MODELS and model not in (_EFFORT_MODEL, _SWITCH_MODEL):
-            return
-
-        self._legacy_effort = str(extra.pop("reasoning_effort", "") or "").strip().lower()
-        output = extra.pop("output_config", None)
-        if isinstance(output, dict):
-            self._explicit_output_config = output.copy()
-        thinking = extra.pop("thinking", None)
-        if isinstance(thinking, dict):
-            self._explicit_thinking = thinking.copy()
-        if model in _CATALOG_EFFORT_MODELS:
-            return  # 合法档位随本次请求区域的公开目录变化。
-
-        provider_id = self.provider_config.get("id")
-        if self._legacy_effort:
-            self._legacy_effort = self._validated_effort(
-                self._legacy_effort, provider_id, model
-            )
-        if self._explicit_output_config and "effort" in self._explicit_output_config:
-            self._explicit_output_config["effort"] = self._validated_effort(
-                self._explicit_output_config["effort"], provider_id, model
-            )
-
+        self._body = ModelBody(
+            model, self._raw_extra_body, self.provider_config["id"], logger.warning
+        )
+        self.provider_config["custom_extra_body"] = self._body.extra
     async def _provider_for_request(self, payloads: dict) -> MiniMaxCodeProvider:
         model = self._request_model(payloads)
         provider = self
-        if model != self._body_model:
+        if model != self._body.model:
             # 基类从实例读取 extra_body；单次切模型共享客户端，不改并发请求的配置。
             provider = copy(self)
             provider.provider_config = self.provider_config.copy()
             provider._configure_model_body(model)
-        if model in _CATALOG_EFFORT_MODELS:
+        if provider._body.uses_catalog:
             region = self._current_region()
             catalog = await _catalog_cache.get(region, _module_models_fetcher)
-            provider._apply_catalog_effort_policy(
-                payloads, catalog.policy_for(model, region)
+            provider._body.apply_catalog(
+                payloads, catalog.policy_for(model, region),
+                provider.thinking_config, provider._effort_getter,
             )
         return provider
 
-    def _apply_catalog_effort_policy(
-        self, payloads: dict, policy: model_catalog.EffortPolicy
-    ) -> None:
-        payloads.pop("thinking", None)
-        output = payloads.get("output_config")
-        output = output if isinstance(output, dict) else {}
-        configured = self._explicit_output_config or {}
-        native = self.thinking_config
-        explicit = (
-            configured.get("effort"),
-            output.get("effort"),
-            native.get("effort") if isinstance(native, dict) else None,
-            self._legacy_effort,
-            payloads.pop("reasoning_effort", None),
-        )
-        candidates = [value for value in explicit if value not in (None, "")]
-        effort = policy.resolve(candidates or [self._effort_getter()])
-        payloads["output_config"] = {**output, **configured, "effort": effort}
-
     def _apply_thinking_config(self, payloads: dict) -> None:
-        if self._body_model not in _CATALOG_EFFORT_MODELS:
-            self._patch_m3_payloads(payloads)
+        if not self._body.uses_catalog:
+            self._body.apply_m3(payloads, bool(self.thinking_config), self._effort_getter)
             super()._apply_thinking_config(payloads)
-
-    @staticmethod
-    def _validated_effort(raw: Any, provider_id: Any, model: Any) -> str:
-        """显式档位校验：合法返回归一化小写；非法告警并回退推荐档位 default。"""
-        effort = str(raw or "").strip().lower()
-        if effort in _EFFORT_LEVELS:
-            return effort
-        logger.warning(
-            f"[mmx] Provider {provider_id} 模型 {model} 的推理档位类型无效"
-            f"（{type(raw).__name__}），已回退 default"
-        )
-        return "default"
-
-    def _resolve_effort(self) -> str:
-        """M3.1 最终档位：显式 output_config > reasoning_effort 旧别名 > 工作台 > default。
-
-        显式档位构造时已校验：非法值告警并固定 default，不向低优先级滑落。
-        """
-        if self._explicit_output_config is not None and (
-            "effort" in self._explicit_output_config
-        ):
-            return self._explicit_output_config["effort"]
-        if self._legacy_effort:
-            return self._legacy_effort
-        effort = str(self._effort_getter() or "").strip().lower()
-        return effort if effort in _EFFORT_LEVELS else "default"
-
-    def _patch_m3_payloads(self, payloads: dict) -> None:
-        """保留 M3.1-Flash 的档位与 M3 的思考开关。"""
-        model = self._body_model
-        if model not in (_EFFORT_MODEL, _SWITCH_MODEL):
-            return
-        if model == _EFFORT_MODEL:
-            if self.thinking_config:
-                # 显式 anth_thinking_config：先恢复非冲突显式字段再交基类，
-                # native thinking/effort 由基类应用并覆盖显式档位
-                if self._explicit_output_config is not None:
-                    payloads["output_config"] = dict(self._explicit_output_config)
-                elif self._legacy_effort:
-                    payloads["output_config"] = {"effort": self._legacy_effort}
-                return
-            payloads.pop("thinking", None)
-            if self._explicit_thinking is not None:
-                payloads["thinking"] = dict(self._explicit_thinking)
-            output_config = (
-                dict(self._explicit_output_config)
-                if self._explicit_output_config is not None
-                else {}
-            )
-            output_config["effort"] = self._resolve_effort()
-            payloads["output_config"] = output_config
-            return
-        # M3：二值开关，不吃工作台档位，也不发送档位字段
-        payloads.pop("output_config", None)
-        if self.thinking_config:
-            # 显式 anth_thinking_config：native thinking 交基类应用；
-            # 显式 thinking/output_config 对 M3 均为冲突字段，不恢复
-            return
-        if self._explicit_thinking is not None:
-            payloads["thinking"] = dict(self._explicit_thinking)
-        elif not isinstance(payloads.get("thinking"), dict):
-            payloads["thinking"] = {"type": "adaptive"}
 
     async def _query(self, payloads: dict, tools: Any, **kwargs: Any):
         provider = await self._provider_for_request(payloads)

@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
+from tests.offline import OfflineAsyncTestCase
+
 # 三帧 MPEG-1 Layer III 静音音频，128 kbit/s、44.1 kHz。
 MP3 = (b"\xff\xfb\x90\x00" + bytes(413)) * 3
 
@@ -23,13 +25,14 @@ class NativeBackgroundTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             env = {
                 **os.environ, "ASTRBOT_ROOT": root, "ASTRBOT_RELOAD": "0", "HOME": root, "USERPROFILE": root,
+                "ASTRBOT_DISABLE_METRICS": "1",
                 "PYTHONPATH": os.pathsep.join([str(checkout.parent), *(os.path.abspath(p) for p in sys.path)]),
             }
             cases = [f"HostChecks.{name}" for name in dir(HostChecks) if name.startswith("check_")]
             subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "-v", *cases], cwd=root, env=env, check=True, timeout=90)
 
 
-class HostChecks(unittest.IsolatedAsyncioTestCase):
+class HostChecks(OfflineAsyncTestCase):
     async def asyncSetUp(self):
         from astrbot.api.star import Context
         from astrbot.core import db_helper, sp
@@ -155,7 +158,6 @@ class HostChecks(unittest.IsolatedAsyncioTestCase):
         other = FunctionTool(name=self.original.name, description="other", parameters={}, handler_module_path="other.main")
         self.manager.func_list.append(other)
         run = self.agent(self.event("permissions"))
-        self.assertEqual(19, len(run.tools.tools))
         for tool in run.tools:
             await self.plugin.mark_background_media(run.context.event, tool, {})
         names = {

@@ -12,8 +12,8 @@ import httpx
 from astrbot.api import logger
 
 from .endpoints import MATRIX_BASES
+from .llm_payload import NAMED_EFFORTS
 
-NAMED_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _DEFAULT_TTL = 300
 
 

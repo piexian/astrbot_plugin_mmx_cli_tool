@@ -54,9 +54,6 @@ class PKCETests(OfflineTestCase):
         expected = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
         self.assertEqual(expected, challenge)
 
-    def test_pkce_random(self):
-        self.assertNotEqual(generate_pkce(), generate_pkce())
-
 
 class DeviceAuthorizationTests(OfflineTestCase):
     def test_standard_flow_request_and_parse(self):

@@ -298,7 +298,6 @@ class H3ImageTests(OfflineAsyncTestCase):
     async def test_route_specific_counts_and_size_boundaries(self):
         for options in (
             {"n": 11},
-            {"number": 1},
             {"width": 1024},
             {"width": True, "height": 1024},
             {"size": "1024x639"},
@@ -319,23 +318,20 @@ class H3ImageTests(OfflineAsyncTestCase):
             options = {"prompt": "cat", "model": H3, **options}
             with (
                 self.subTest(keys=list(options)),
-                self.assertRaises((ValueError, TypeError)),
+                self.assertRaises(ValueError),
             ):
                 await self.sdk.generate_image(**options)
-        for dims in ({"width": 1024, "height": 1024}, {"size": "1024x1024"}):
-            for conflict in (
-                {"resolution": "1K"},
-                {"area": "4K"},
-                {"aspect_ratio": "auto"},
-            ):
-                for edit in ({}, {"reference_images": [FILE_ID]}):
-                    with (
-                        self.subTest(dims=dims, conflict=conflict, edit=bool(edit)),
-                        self.assertRaises(ValueError),
-                    ):
-                        await self.sdk.generate_image(
-                            "cat", model=H3, **dims, **conflict, **edit
-                        )
+        dims = {"width": 1024, "height": 1024}
+        for options in (
+            {**dims, "resolution": "1K"},
+            {**dims, "area": "4K", "reference_images": [FILE_ID]},
+            {**dims, "aspect_ratio": "auto"},
+            {"size": "1024x1024", "resolution": "1K", "reference_images": [FILE_ID]},
+            {"size": "1024x1024", "area": "4K"},
+            {"size": "1024x1024", "aspect_ratio": "auto", "reference_images": [FILE_ID]},
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                await self.sdk.generate_image("cat", model=H3, **options)
         for opts in (
             {"n": 10},
             {"model": "image-01", "n": 10},

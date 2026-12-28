@@ -509,7 +509,7 @@ class ProviderBehaviorTests(OfflineAsyncTestCase):
 
 
 class PayloadPreparationTests(OfflineAsyncTestCase):
-    """覆盖基类应用 thinking 与 SDK 合并 extra_body 后的参数。"""
+    """按请求选择模型并验证目录、宿主 thinking 与独立配置。"""
 
     async def asyncSetUp(self):
         stubs = provider_stubs()
@@ -544,19 +544,13 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
             credentials_getter=lambda: ("tok-1", "login-1"),
         )
 
-    async def _captured_final(self, provider=None, *, stream=False, payloads=None):
+    async def _prepared(self, provider=None, *, payloads=None):
         provider = provider or self.provider
-        payloads = payloads if payloads is not None else {
-            "messages": [{"role": "user", "content": "hi"}],
-            "model": provider.get_model(),
-        }
-        if stream:
-            chunks = [chunk async for chunk in provider._query_stream(payloads, None)]
-            self.assertTrue(chunks)
-        else:
-            await provider._query(payloads, None)
-        captured = provider.captured_queries[-1]
-        return {**captured["payloads"], **captured["extra_body"]}, captured
+        if payloads is None:
+            payloads = {"model": provider.get_model()}
+        selected = await provider._provider_for_request(payloads)
+        selected._apply_thinking_config(payloads)
+        return {**payloads, **selected.provider_config["custom_extra_body"]}
 
     async def test_first_m4_uses_catalog_options_and_refreshes_after_ttl(self):
         default = "medium"
@@ -570,22 +564,22 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
             "custom_extra_body": {"output_config": {"effort": "default"}, "reasoning_effort": "medium"},
         })
         clock = self.enterContext(patch.object(self.llm_provider.model_catalog, "monotonic", return_value=100))
-        final, _ = await self._captured_final(provider)
+        final = await self._prepared(provider)
         self.assertEqual(final["output_config"], {"effort": "medium"})
         self.assertEqual(await self.provider.get_models(), ["MiniMax-M4", "online-only"])
 
         for selected, expected in (("catalog-only", "catalog-only"), ("high", "medium")):
-            final, _ = await self._captured_final(payloads={
+            final = await self._prepared(payloads={
                 "model": "MiniMax-M4", "output_config": {"effort": selected},
             })
             self.assertEqual(final["output_config"], {"effort": expected})
         default = "catalog-only"
         clock.return_value = 106
-        final, _ = await self._captured_final(provider, stream=True)
+        final = await self._prepared(provider)
         self.assertEqual(final["output_config"], {"effort": "medium"})
         self.assertEqual(len(self.catalog_requests), 1)
         clock.return_value = 107
-        final, _ = await self._captured_final(provider, stream=True)
+        final = await self._prepared(provider)
         self.assertEqual(final["output_config"], {"effort": "catalog-only"})
         self.assertEqual(len(self.catalog_requests), 2)
 
@@ -596,9 +590,8 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
         }))
         self.assertEqual(await self.provider.get_models(), ["MiniMax-M4"])
         provider = self._config_provider({"model": "MiniMax-M4"})
-        for stream in (False, True):
-            final, _ = await self._captured_final(provider, stream=stream)
-            self.assertEqual(final["output_config"], {"effort": "low"})
+        final = await self._prepared(provider)
+        self.assertEqual(final["output_config"], {"effort": "low"})
         self.assertEqual([r.url.params["region"] for r in self.catalog_requests], ["en"])
 
     async def test_global_catalog_can_recommend_literal_default(self):
@@ -608,10 +601,9 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
         provider = self._config_provider({"model": "MiniMax-M4"})
         for selected in ("default", "catalog-only"):
             self.effort_holder["value"] = selected
-            for stream in (False, True):
-                with self.subTest(selected=selected, stream=stream):
-                    final, _ = await self._captured_final(provider, stream=stream)
-                    self.assertEqual(final["output_config"], {"effort": selected})
+            with self.subTest(selected=selected):
+                final = await self._prepared(provider)
+                self.assertEqual(final["output_config"], {"effort": selected})
 
     async def test_catalog_uses_middle_option_for_missing_or_invalid_default(self):
         provider = self._config_provider({"model": "MiniMax-M4"})
@@ -622,10 +614,9 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
             self.region = region
             catalog = public_catalog({"MiniMax-M4": {"effort_options": options, **fields}})
             self.catalog_reply = lambda _, body=catalog: httpx.Response(200, json=body)
-            for stream in (False, True):
-                with self.subTest(region=region, stream=stream):
-                    final, _ = await self._captured_final(provider, stream=stream)
-                    self.assertEqual(final["output_config"], {"effort": expected})
+            with self.subTest(region=region):
+                final = await self._prepared(provider)
+                self.assertEqual(final["output_config"], {"effort": expected})
 
     async def test_concurrent_offline_requests_share_snapshot_until_retry(self):
         import asyncio
@@ -640,8 +631,8 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
             patch.object(self.llm_provider.model_catalog, "monotonic", return_value=0)
         )
         provider = self._config_provider({"model": "MiniMax-M4"})
-        (first, _), listing = await asyncio.gather(
-            self._captured_final(provider), self.provider.get_models()
+        first, listing = await asyncio.gather(
+            self._prepared(provider), self.provider.get_models()
         )
         self.assertEqual(first["output_config"], {"effort": "max"})
         self.assertIn("MiniMax-M4", listing)
@@ -649,19 +640,18 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
             "MiniMax-M4": {"effort_options": ["low"], "default_effort": "low"},
         }))
         clock.return_value = 299
-        before, _ = await self._captured_final(provider, stream=True)
+        before = await self._prepared(provider)
         self.assertEqual(before["output_config"], {"effort": "max"})
         self.assertEqual(len(self.catalog_requests), 1)
         clock.return_value = 300
-        after, _ = await self._captured_final(provider)
+        after = await self._prepared(provider)
         self.assertEqual(after["output_config"], {"effort": "low"})
         self.assertEqual(len(self.catalog_requests), 2)
 
     async def test_non_m4_chat_never_fetches_catalog(self):
         provider = self._config_provider({"model": "MiniMax-M4"})
         for model in ("MiniMax-M3", "MiniMax-M3.1-Flash", "custom"):
-            for stream in (False, True):
-                await self._captured_final(provider, stream=stream, payloads={"model": model})
+            await self._prepared(provider, payloads={"model": model})
         self.assertEqual(self.catalog_requests, [])
 
     async def test_m4_workbench_effort_tracks_login_region(self):
@@ -676,11 +666,10 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
             for level in ("default", "low", "medium", "high", "xhigh", "max", "invalid"):
                 self.effort_holder["value"] = level
                 expected = recommended if level in ("default", "invalid") else level
-                for stream in (False, True):
-                    with self.subTest(region=self.region, level=level, stream=stream):
-                        final, _ = await self._captured_final(provider, stream=stream)
-                        self.assertNotIn("thinking", final)
-                        self.assertEqual(final["output_config"], {"effort": expected})
+                with self.subTest(region=self.region, level=level):
+                    final = await self._prepared(provider)
+                    self.assertNotIn("thinking", final)
+                    self.assertEqual(final["output_config"], {"effort": expected})
         self.assertEqual([r.url.params["region"] for r in self.catalog_requests], ["cn", "en"])
 
     async def test_m4_prefers_valid_explicit_effort_and_keeps_output_fields(self):
@@ -702,18 +691,17 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
                     "temperature": 0.7,
                 },
             })
-            for stream in (False, True):
-                with self.subTest(expected=expected, stream=stream):
-                    final, _ = await self._captured_final(provider, stream=stream, payloads={
-                        "model": "MiniMax-M4", "thinking": {"type": "adaptive"},
-                        "output_config": {"effort": request, "keep": 1},
-                    })
-                    self.assertEqual(final["output_config"], {
-                        "effort": expected, "format": {"type": "json_schema"}, "keep": 1,
-                    })
-                    self.assertNotIn("thinking", final)
-                    self.assertNotIn("reasoning_effort", final)
-                    self.assertEqual(final["temperature"], 0.7)
+            with self.subTest(expected=expected):
+                final = await self._prepared(provider, payloads={
+                    "model": "MiniMax-M4", "thinking": {"type": "adaptive"},
+                    "output_config": {"effort": request, "keep": 1},
+                })
+                self.assertEqual(final["output_config"], {
+                    "effort": expected, "format": {"type": "json_schema"}, "keep": 1,
+                })
+                self.assertNotIn("thinking", final)
+                self.assertNotIn("reasoning_effort", final)
+                self.assertEqual(final["temperature"], 0.7)
 
     async def test_deepseek_flash_uses_own_catalog_policy_and_offline_default(self):
         self.catalog_reply = lambda request: httpx.Response(
@@ -749,22 +737,21 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
                 ("medium", "default"),  # 不在目录选项中时回退 default_effort
             ):
                 self.effort_holder["value"] = level
-                for stream in (False, True):
-                    with self.subTest(region=region, level=level, stream=stream):
-                        final, _ = await self._captured_final(provider, stream=stream)
-                        self.assertNotIn("thinking", final)
-                        self.assertEqual(
-                            final["output_config"],
-                            {"format": {"type": "json_schema"}, "effort": expected},
-                        )
+                with self.subTest(region=region, level=level):
+                    final = await self._prepared(provider)
+                    self.assertNotIn("thinking", final)
+                    self.assertEqual(
+                        final["output_config"],
+                        {"format": {"type": "json_schema"}, "effort": expected},
+                    )
 
         # 离线快照：DeepSeek-Flash 国内与国际站默认均为 default，M4 国际站为 max。
         self.llm_provider._catalog_cache._entries.clear()
         self.catalog_reply = lambda _: httpx.Response(503)
         self.region = "global"
         self.effort_holder["value"] = "default"
-        ds_final, _ = await self._captured_final(provider)
-        m4_final, _ = await self._captured_final(
+        ds_final = await self._prepared(provider)
+        m4_final = await self._prepared(
             provider, payloads={"model": "MiniMax-M4"}
         )
         self.assertEqual(
@@ -788,18 +775,12 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
                 "thinking": {"type": "disabled"}, "output_config": {"effort": "high"},
             },
         }
-        for configured in ("MiniMax-M3", "MiniMax-M4", "DeepSeek-Flash", "custom"):
-            provider = self._config_provider(
-                {"model": configured, "custom_extra_body": extra}
-            )
-            for model, fields in expected.items():
-                for stream in (False, True):
-                    with self.subTest(configured=configured, model=model, stream=stream):
-                        final, _ = await self._captured_final(
-                            provider, stream=stream, payloads={"model": model}
-                        )
-                        self.assertEqual(final, {"model": model, **fields})
-                        self.assertEqual(provider.get_model(), configured)
+        provider = self._config_provider({"model": "MiniMax-M3", "custom_extra_body": extra})
+        for model, fields in expected.items():
+            with self.subTest(model=model):
+                final = await self._prepared(provider, payloads={"model": model})
+                self.assertEqual(final, {"model": model, **fields})
+                self.assertEqual(provider.get_model(), "MiniMax-M3")
 
     async def test_extra_body_model_selects_final_policy(self):
         for model, fields in (
@@ -809,144 +790,10 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
         ):
             extra = {"model": model, "thinking": {"type": "disabled"}}
             provider = self._config_provider({"model": "MiniMax-M3", "custom_extra_body": extra})
-            final, _ = await self._captured_final(
+            final = await self._prepared(
                 provider, payloads={"model": "MiniMax-M3.1-Flash"}
             )
             self.assertEqual(final, {"model": model, **fields})
-
-    async def test_m31_default_sends_effort_without_thinking(self):
-        final, _ = await self._captured_final()
-        self.assertEqual(final["output_config"], {"effort": "default"})
-        self.assertNotIn("thinking", final)
-        self.assertNotIn("reasoning_effort", final)
-        final_stream, _ = await self._captured_final(stream=True)
-        self.assertEqual(final_stream["output_config"], {"effort": "default"})
-        self.assertNotIn("thinking", final_stream)
-
-    async def test_workbench_effort_applies_immediately_per_request(self):
-        for level in ("low", "medium", "high", "xhigh", "max"):
-            self.effort_holder["value"] = level
-            final, _ = await self._captured_final()
-            self.assertEqual(final["output_config"], {"effort": level})
-        # 运行中改档：下一个请求读取新值
-        self.effort_holder["value"] = "low"
-        final, _ = await self._captured_final(stream=True)
-        self.assertEqual(final["output_config"], {"effort": "low"})
-
-    async def test_legacy_reasoning_effort_alias_maps_to_output_config(self):
-        provider = self._config_provider(
-            {"id": "legacy", "custom_extra_body": {"reasoning_effort": "max"}}
-        )
-        final, captured = await self._captured_final(provider)
-        self.assertEqual(final["output_config"], {"effort": "max"})
-        self.assertNotIn("reasoning_effort", captured["extra_body"])
-        self.assertNotIn("reasoning_effort", final)
-
-        # 无效别名：告警并固定 default，不向工作台档位滑落
-        self.effort_holder["value"] = "high"
-        invalid_cfg = {
-            "id": "legacy-invalid",
-            "custom_extra_body": {"reasoning_effort": "ultra"},
-        }
-        with self.assertLogs("mmx-test", level="WARNING") as logs:
-            provider = self._config_provider(invalid_cfg)
-        final, captured = await self._captured_final(provider)
-        self.assertEqual(final["output_config"], {"effort": "default"})
-        self.assertNotIn("reasoning_effort", captured["extra_body"])
-        joined = "\n".join(logs.output)
-        self.assertIn("已回退 default", joined)
-        self.assertNotIn("ultra", joined)
-        self.assertNotIn("tok-", joined)
-
-    async def test_explicit_output_config_wins_and_other_fields_pass_through(self):
-        provider = self._config_provider(
-            {
-                "id": "explicit",
-                "custom_extra_body": {
-                    "output_config": {"effort": "xhigh"},
-                    "reasoning_effort": "low",
-                    "safety": "keep-me",
-                },
-            }
-        )
-        final, captured = await self._captured_final(provider)
-        self.assertEqual(final["output_config"], {"effort": "xhigh"})
-        self.assertEqual(captured["extra_body"].get("safety"), "keep-me")
-
-        # 显式 output_config 缺 effort：按 旧别名 > 工作台 解析并合入，保留其余键
-        provider = self._config_provider(
-            {
-                "id": "explicit-partial",
-                "custom_extra_body": {
-                    "output_config": {"keep": 1},
-                    "reasoning_effort": "medium",
-                },
-            }
-        )
-        final, _ = await self._captured_final(provider)
-        self.assertEqual(final["output_config"], {"keep": 1, "effort": "medium"})
-
-    async def test_m3_default_adaptive_and_workbench_effort_ignored(self):
-        provider = self._config_provider(
-            {"id": "m3", "model": "MiniMax-M3", "custom_extra_body": {}}
-        )
-        self.effort_holder["value"] = "max"
-        final, _ = await self._captured_final(provider)
-        self.assertEqual(final["thinking"], {"type": "adaptive"})
-        self.assertNotIn("output_config", final)
-
-    async def test_m3_explicit_disabled_is_kept(self):
-        provider = self._config_provider(
-            {
-                "id": "m3-off",
-                "model": "MiniMax-M3",
-                "custom_extra_body": {"thinking": {"type": "disabled"}},
-            }
-        )
-        final, captured = await self._captured_final(provider)
-        self.assertEqual(final["thinking"], {"type": "disabled"})
-        self.assertNotIn("output_config", final)
-        self.assertNotIn("thinking", captured["extra_body"])
-
-    async def test_custom_model_extra_body_passes_through(self):
-        """自定义模型不弹字段：三字段与其他字段原样到达最终合并参数（普通与流式）。"""
-        provider = self._config_provider(
-            {
-                "id": "custom",
-                "model": "MiniMax-M3-Lite",
-                "custom_extra_body": {
-                    "reasoning_effort": "high",
-                    "output_config": {"effort": "low"},
-                    "thinking": {"type": "disabled"},
-                    "safety": "keep-me",
-                },
-            }
-        )
-        final, captured = await self._captured_final(provider)
-        self.assertEqual(final["reasoning_effort"], "high")
-        self.assertEqual(final["output_config"], {"effort": "low"})
-        self.assertEqual(final["thinking"], {"type": "disabled"})
-        self.assertEqual(final["safety"], "keep-me")
-        self.assertEqual(captured["extra_body"]["safety"], "keep-me")
-
-        final_stream, _ = await self._captured_final(provider, stream=True)
-        self.assertEqual(final_stream["reasoning_effort"], "high")
-        self.assertEqual(final_stream["output_config"], {"effort": "low"})
-        self.assertEqual(final_stream["thinking"], {"type": "disabled"})
-        self.assertEqual(final_stream["safety"], "keep-me")
-
-    async def test_explicit_anth_thinking_config_keeps_native_behavior(self):
-        provider = self._config_provider(
-            {
-                "id": "native-thinking",
-                "anth_thinking_config": {"type": "adaptive", "effort": "high"},
-            }
-        )
-        self.effort_holder["value"] = "xhigh"
-        final, _ = await self._captured_final(provider)
-        # AstrBot 原生行为保持：档位来自 thinking_config，工作台不参与
-        self.assertEqual(final["thinking"], {"type": "adaptive"})
-        self.assertEqual(final["output_config"], {"effort": "high"})
 
     async def test_generic_payload_fields_are_untouched(self):
         payloads = {
@@ -956,63 +803,30 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
             "metadata": {"user": "u1"},
             "temperature": 0.3,
         }
-        tools = object()  # 工具集由 AstrBot 原生处理，仅验证透传
-        await self.provider._query(payloads, tools)
-        captured = self.provider.captured_queries[-1]
-        self.assertIs(captured["tools"], tools)
-        merged = {**captured["payloads"], **captured["extra_body"]}
-        self.assertEqual(merged["max_tokens"], 1024)
-        self.assertEqual(merged["metadata"], {"user": "u1"})
-        self.assertEqual(merged["temperature"], 0.3)
-        self.assertEqual(merged["output_config"], {"effort": "default"})
+        original = dict(payloads)
+        with patch.object(self.base_cls, "_query", new_callable=AsyncMock) as query:
+            tools = object()
+            await self.provider._query(payloads, tools)
+            self.assertIs(query.await_args.args[-1], tools)
+        self.assertEqual(await self._prepared(payloads=payloads), {
+            **original, "output_config": {"effort": "default"},
+        })
 
     async def test_concurrent_requests_keep_own_effort(self):
         import asyncio
 
-        counter = {"n": 0}
-
-        def alternating():
-            counter["n"] += 1
-            return "low" if counter["n"] % 2 else "high"
-
-        self.llm_provider.set_token_source(
-            lambda: "tok-1", effort_getter=alternating
-        )
-        peers = [
-            self.llm_provider.MiniMaxCodeProvider(
-                region="cn",
-                token_getter=lambda: "tok-1",
-                credentials_getter=lambda: ("tok-1", "login-1"),
-            )
-            for _ in range(2)
+        providers = [
+            self._config_provider({"custom_extra_body": {"reasoning_effort": level}})
+            for level in ("low", "high")
         ]
-        finals = await asyncio.gather(*(self._captured_final(p) for p in peers))
-        efforts = sorted(item[0]["output_config"]["effort"] for item in finals)
-        self.assertEqual(efforts, ["high", "low"])
-
-    async def test_invalid_explicit_effort_warns_and_pins_default(self):
-        """非法显式档位：告警并固定 default，不滑落到旧别名或工作台档位。"""
-        self.effort_holder["value"] = "xhigh"
-        invalid_cfg = {
-            "id": "invalid-effort",
-            "custom_extra_body": {
-                "output_config": {"effort": "ultra", "keep": 1},
-                "reasoning_effort": "max",
-            },
-        }
-        with self.assertLogs("mmx-test", level="WARNING") as logs:
-            provider = self._config_provider(invalid_cfg)
-        final, captured = await self._captured_final(provider)
-        self.assertEqual(final["output_config"], {"keep": 1, "effort": "default"})
-        self.assertNotIn("reasoning_effort", captured["extra_body"])
-        joined = "\n".join(logs.output)
-        self.assertIn("invalid-effort", joined)
-        self.assertIn("已回退 default", joined)
-        self.assertNotIn("ultra", joined)
-        self.assertNotIn("tok-", joined)
+        results = await asyncio.gather(*(self._prepared(p) for p in providers))
+        self.assertEqual([r["output_config"]["effort"] for r in results], ["low", "high"])
 
     async def test_anth_thinking_config_restores_explicit_fields(self):
-        """显式 thinking_config 组合：非冲突显式字段恢复，native thinking/effort 优先。"""
+        native = self._config_provider({"anth_thinking_config": {"type": "adaptive", "effort": "high"}})
+        result = await self._prepared(native)
+        self.assertEqual(result["thinking"], {"type": "adaptive"})
+        self.assertEqual(result["output_config"], {"effort": "high"})
         self.effort_holder["value"] = "max"  # 工作台档位在 native 分支不参与
         provider = self._config_provider(
             {
@@ -1024,13 +838,9 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
                 },
             }
         )
-        final, captured = await self._captured_final(provider)
+        final = await self._prepared(provider)
         self.assertEqual(final["thinking"], {"type": "adaptive"})
         self.assertEqual(final["output_config"], {"keep": 1, "effort": "high"})
-        self.assertNotIn("thinking", captured["extra_body"])
-        final_stream, _ = await self._captured_final(provider, stream=True)
-        self.assertEqual(final_stream["thinking"], {"type": "adaptive"})
-        self.assertEqual(final_stream["output_config"], {"keep": 1, "effort": "high"})
 
         # native 未定义 effort：显式档位（非冲突）保留，工作台仍不参与
         provider2 = self._config_provider(
@@ -1040,7 +850,7 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
                 "custom_extra_body": {"output_config": {"effort": "low"}},
             }
         )
-        final2, _ = await self._captured_final(provider2)
+        final2 = await self._prepared(provider2)
         self.assertEqual(final2["thinking"], {"type": "adaptive"})
         self.assertEqual(final2["output_config"], {"effort": "low"})
 

@@ -109,9 +109,15 @@ class ServiceTests(OfflineAsyncTestCase):
         self.assertEqual(status, await self.service.wait_ready(0))
         status["state"] = "closed"
         cap = await self.service.capabilities()
-        self.assertEqual(16, len(cap["features"]))
+        features = {
+            "image.generate", "image.search", "image.reverse_search", "image.describe",
+            "video.generate", "video.tasks", "audio.synthesize", "audio.transcribe",
+            "audio.voices", "audio.music_generate", "audio.sound_effect", "web.search",
+            "file.upload", "file.list", "file.delete", "quota.query",
+        }
+        self.assertCountEqual(features, cap["features"])
         cap["features"].clear()
-        self.assertEqual(16, len((await self.service.capabilities())["features"]))
+        self.assertCountEqual(features, (await self.service.capabilities())["features"])
         self.assertEqual("ready", (await self.service.get_status())["state"])
         for name in ("client", "store", "config", "close", "cancel_task"):
             self.assertFalse(hasattr(self.service, name))
@@ -271,19 +277,15 @@ class ServiceTests(OfflineAsyncTestCase):
             lambda: self.service.transcribe("audio.mp3", stream=True, out="a.json"),
             lambda: self.service.transcribe("audio.mp3", response_format="bad"),
             lambda: self.service.delete_file("nonnumeric"),
+            lambda: self.service.generate_image("cat", model=123),
+            lambda: self.service.generate_image("cat", seed=True),
+            lambda: self.service.generate_video("cat", model=123),
+            lambda: self.service.generate_video("cat", duration=True),
+            lambda: self.service.synthesize_speech("hello", volume=float("nan")),
+            lambda: self.service.synthesize_speech("hello", subtitles="true"),
+            lambda: self.service.download_video("123", video_url="file:///secret"),
+            lambda: self.service.delete_file(1.5),
         ]
-        calls.extend(
-            [
-                lambda: self.service.generate_image("cat", model=123),
-                lambda: self.service.generate_image("cat", seed=True),
-                lambda: self.service.generate_video("cat", model=123),
-                lambda: self.service.generate_video("cat", duration=True),
-                lambda: self.service.synthesize_speech("hello", volume=float("nan")),
-                lambda: self.service.synthesize_speech("hello", subtitles="true"),
-                lambda: self.service.download_video("123", video_url="file:///secret"),
-                lambda: self.service.delete_file(1.5),
-            ]
-        )
         for call in calls:
             with self.subTest(call=call):
                 with self.assertRaises(ValueError):
