@@ -67,7 +67,6 @@ jobs:
           ASTRBOT_ROOT: ${{ runner.temp }}/mmx-astrbot
           ASTRBOT_RELOAD: "0"
         run: |
-          python -B -m unittest discover -s tests -p native_discovery.py -v
           python -B -m unittest discover -s tests -p native_llm_payload.py -v
           python -B -m unittest discover -s tests/integration -p 'test_*.py' -v
 

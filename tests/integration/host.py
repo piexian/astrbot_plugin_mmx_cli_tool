@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import os
 import tempfile
+import uuid
 from contextlib import chdir
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,8 +19,9 @@ ROOT = Path(_workspace.name)
 ENV = {"ASTRBOT_RELOAD": "0", "ASTRBOT_DISABLE_METRICS": "1", "HOME": str(ROOT), "USERPROFILE": str(ROOT)}
 with forbid_external_network(), chdir(ROOT), patch.dict(os.environ, ENV, ASTRBOT_ROOT=str(ROOT)):
     from astrbot.api.event import AstrMessageEvent
+    from astrbot.api import AstrBotConfig
     from astrbot.api.star import Context
-    from astrbot.core import astrbot_config, db_helper
+    from astrbot.core import db_helper
     from astrbot.core.platform import AstrBotMessage, MessageMember, MessageType, PlatformMetadata
     from astrbot.core.provider.func_tool_manager import FunctionToolManager
     from astrbot.core.provider.manager import ProviderManager
@@ -54,7 +56,10 @@ async def delivery(source):
 
 def new_context(config=None, *, platforms=None):
     if config is None:
-        config = dict(astrbot_config, provider=[], provider_sources=[])
+        path = Path(os.environ["ASTRBOT_ROOT"]) / f"host-{uuid.uuid4().hex}.json"
+        config = AstrBotConfig(str(path), default_config={
+            "provider": [], "provider_sources": [], "provider_settings": {},
+        })
     manager = SimpleNamespace(confs={"default": config}, get_conf=lambda umo: config)
     providers = ProviderManager(manager, db_helper, SimpleNamespace(default_persona=""))
     providers.llm_tools = FunctionToolManager()
@@ -84,6 +89,8 @@ class HostCase(OfflineAsyncTestCase):
         self.addCleanup(provider_registry.__setitem__, slice(None), provider_registry.copy())
         self.enterContext(patch.dict(vars(active_event_registry), vars(ActiveEventRegistry())))
         self.addAsyncCleanup(self._drain_background)
+        self.addCleanup(llm_provider.set_http_observer, None)
+        self.owners = {}
         self.addCleanup(llm_provider.clear_token_source)
         self.addCleanup(llm_provider.unregister_provider_adapter_type)
 
@@ -98,6 +105,11 @@ class HostCase(OfflineAsyncTestCase):
     async def initialize(self, plugin):
         owner = StarMetadata(author="piexian", name="astrbot_plugin_mmx_cli_tool", star_cls=plugin)
         registry = plugin.context.service
+        self.addAsyncCleanup(plugin.terminate)
         self.addCleanup(registry._remove, owner)
         with plugin_scope(owner.plugin_id), registry._lifecycle(owner):
             await plugin.initialize()
+        self.owners[plugin] = owner
+
+    def unpublish(self, plugin):
+        plugin.context.service._remove(self.owners.pop(plugin))

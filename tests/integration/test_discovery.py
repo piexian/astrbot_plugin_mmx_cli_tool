@@ -1,45 +1,46 @@
-"""在独立进程和临时根目录中验证 AstrBot 原生服务，不启动机器人或连接账号。"""
+"""在真实管理器中检查原生服务发布、失效和重载。"""
 
 import asyncio
 import inspect
-import os
-import sys
-import tempfile
-from tests.offline import OfflineAsyncTestCase
-from contextlib import chdir
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
+from tests.integration.host import HostCase, main, new_context
+from astrbot.core.star.plugin_service import PluginServiceRegistry
+from astrbot.core.star.star_manager import PluginManager
 
-class DiscoveryTests(OfflineAsyncTestCase):
+
+class DiscoveryTests(HostCase):
+    ids = "piexian/astrbot_plugin_mmx_cli_tool", "minimax"
+    checkout = Path(__file__).resolve().parents[2]
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.checkout = Path(__file__).resolve().parents[1]
-        cls.root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        cls.enterClassContext(chdir(cls.root))
-        cls.enterClassContext(patch.dict(os.environ, ASTRBOT_ROOT=str(cls.root), ASTRBOT_RELOAD="0"))
-        cls.enterClassContext(patch.object(sys, "path", [str(cls.checkout.parent), *sys.path]))
+        cls.context = new_context()
+        cls.providers = cls.context.provider_manager
+        cls.manager = PluginManager(cls.context, cls.context.get_config())
+        cls.addClassCleanup(cls._release_host)
 
-    async def asyncSetUp(self):
-        from astrbot.api.star import Context
-        from astrbot.core import astrbot_config
-        from astrbot.core.provider.manager import ProviderManager
-        from astrbot.core.star.star_manager import PluginManager
+    @classmethod
+    def _release_host(cls):
+        cls.context._star_manager = None
+        del cls.manager, cls.providers, cls.context
 
-        self.providers = ProviderManager(
-            SimpleNamespace(confs={"default": astrbot_config}), None, SimpleNamespace(default_persona="")
-        )
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(self.context, "service", PluginServiceRegistry()))
+        self.enterContext(patch.object(self.providers, main._PROVIDER_HOT_FLAG, False, create=True))
+        self.addCleanup(self.context.registered_web_apis.clear)
+        self.addCleanup(self.providers.llm_tools.func_list.clear)
+        self.addAsyncCleanup(self._release_providers)
 
-        self.context = Context(
-            event_queue=asyncio.Queue(), config=astrbot_config, db=None,
-            provider_manager=self.providers,
-            platform_manager=None, conversation_manager=None, message_history_manager=None,
-            persona_manager=None, astrbot_config_mgr=None, knowledge_base_manager=None, cron_manager=None,
-        )
-        self.manager = PluginManager(self.context, astrbot_config)
-        self.ids = "piexian/astrbot_plugin_mmx_cli_tool", "minimax"
+    async def _release_providers(self):
+        for pid in list(self.providers.inst_map):
+            await self.providers.terminate_provider(pid)
+        self.providers.curr_provider_inst = None
+        self.assertEqual(self.providers.provider_insts, [])
+        self.assertFalse(self.context.service.probe(*self.ids))
 
     def new_provider(self, keys):
         from astrbot.core.utils.plugin_scope import plugin_scope

@@ -527,13 +527,12 @@ CI（`.github/workflows/tests.yml`）：
 离线桩：
 
 - `tests/support.py::plugin_modules(root)` 提供工具、消息组件、配置和 Web API 的离线替身，并在该环境中导入插件。插件数据写入 `root/plugin_data/astrbot_plugin_mmx_cli_tool/`，临时文件写入 `root/temp/`。
-- `tests/support.py::provider_stubs()` 提供离线的供应商和 Anthropic SDK 替身；`tests/test_llm_provider.py::make_fake_context()` 构造模型加载与卸载所用的管理器。
+- 供应商配置、注册和重载由 `tests/integration/test_provider_lifecycle.py` 和 `test_discovery.py` 使用真实宿主检查。
 - HTTP 用 `httpx.MockTransport`，常见写法是 `client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))`。`ImageAPI.save`、`VideoAPI.download`、`SpeechAPI.save`、`VisionAPI` 取 URL 图片会自己创建 `httpx.AsyncClient`，测试里必须打补丁。
 
 真实宿主测试（在安装了 `astrbot==4.30.4` 的环境中分别运行）：
 
 ```bash
-python -B -m unittest discover -s tests -p native_discovery.py -v
 python -B -m unittest discover -s tests -p native_llm_payload.py -v
 python -B -m unittest discover -s tests/integration -p 'test_*.py' -v
 ```

@@ -17,9 +17,8 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 
-from support import Event, plugin_modules, provider_stubs  # noqa: E402
+from support import Event, WebApiContext, plugin_modules, provider_stubs  # noqa: E402
 from tests.http_helpers import swap_transport
-from test_llm_provider import make_fake_context  # noqa: E402
 
 from astrbot_plugin_mmx_cli_tool.mmx.errors import (  # noqa: E402
     ErrorCategory,
@@ -91,7 +90,7 @@ class LoginKeyTestCase(OfflineAsyncTestCase):
         self.plugin = self.make_plugin()
 
     def make_plugin(self):
-        context, _, _ = make_fake_context()
+        context = WebApiContext()
         plugin = self.main.Main(context, dict(self.config))
         self.addAsyncCleanup(plugin.terminate)
         plugin._account.fetch_api_key = AsyncMock(return_value=KEY_1)
