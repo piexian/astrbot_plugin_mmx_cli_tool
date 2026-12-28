@@ -289,11 +289,11 @@ class ProviderSourceTests(HostCase):
         plugin = main.Main(context, {"api_key": ["k"]})
         await self.initialize(plugin)
 
-        # 模拟我们的条目已由原生加载（热环境）
         for entry in config["provider"]:
-            inst = SimpleNamespace(provider_config=entry)
-            manager.inst_map[entry["id"]] = inst
-            manager.provider_insts.append(inst)
+            await manager.load_provider(entry)
+        loaded = dict(manager.inst_map)
+        self.assertCountEqual(loaded, [entry["id"] for entry in config["provider"]])
+        manager.load_provider.reset_mock()
 
         plugin._token_store.save(
             OAuthToken(
@@ -310,6 +310,7 @@ class ProviderSourceTests(HostCase):
         self.assertEqual(config["provider_sources"], sources_before)
         self.assertNotIn("region", config["provider_sources"][0])
         manager.load_provider.assert_not_awaited()
+        self.assertEqual(manager.inst_map, loaded)
 
     async def test_terminate_clears_module_token_source(self):
         """正常提供商源路径（无运行时实例）terminate 也必须清理模块来源。"""

@@ -11,11 +11,11 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 
 
-from astrbot_plugin_mmx_cli_tool.mmx.apis.transcription import TranscriptionOptions  # noqa: E402
-from astrbot_plugin_mmx_cli_tool.mmx.direct_command_args import (  # noqa: E402
+from astrbot_plugin_mmx_cli_tool.mmx.apis.transcription import TranscriptionOptions
+from astrbot_plugin_mmx_cli_tool.mmx.direct_command_args import (
     DirectCommandError, parse_transcription_command,
 )
-from astrbot_plugin_mmx_cli_tool.mmx.transcription import TranscriptionService  # noqa: E402
+from astrbot_plugin_mmx_cli_tool.mmx.transcription import TranscriptionService
 from tests.http_helpers import Chunks
 
 

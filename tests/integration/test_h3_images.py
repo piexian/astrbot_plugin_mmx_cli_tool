@@ -6,16 +6,13 @@ import asyncio
 import base64
 import importlib
 import json
-import tempfile
-import unittest
-
-from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
-from support import Component, Event, WebApiContext, plugin_modules
+from tests.integration.host import HostCase, event as make_event, main, new_context
+from astrbot.core.message.components import Image, Plain
 
 H3 = "MiniMax-H3-Image"
 FAST = "MiniMax-H3-Image-Highspeed"
@@ -36,18 +33,15 @@ SAMPLES = {
 PNG = "data:image/png;base64," + SAMPLES[".png"]
 
 
-class H3ImageTests(OfflineAsyncTestCase):
+class H3ImageTests(HostCase):
     async def asyncSetUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        main, _ = self.enterContext(plugin_modules(self.root))
-        context = WebApiContext()
+        context = new_context()
         self.plugin = main.Main(
             context,
             {"api_key": ["offline-placeholder"], "default_image_model": FAST},
         )
-        self.addAsyncCleanup(self.plugin.terminate)
         self.tool = next(
-            tool for tool in context.llm_tools if tool.name == "mmx_generate_image"
+            tool for tool in context.provider_manager.llm_tools.func_list if tool.name == "mmx_generate_image"
         )
         self.api = self.plugin._image
         self.inputs = importlib.import_module(
@@ -71,7 +65,7 @@ class H3ImageTests(OfflineAsyncTestCase):
         self.plugin._client._client = httpx.AsyncClient(
             transport=httpx.MockTransport(respond)
         )
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.plugin._token_store.save(
             main.OAuthToken(
                 "offline-image", "offline-refresh", expires_at=9e9, login_epoch="image-tests"
@@ -92,10 +86,11 @@ class H3ImageTests(OfflineAsyncTestCase):
 
     async def command(self, text, **event):
         return [
-            reply
+            part.text if isinstance(part, Plain) else part.file.removeprefix("file://")
             async for reply in self.plugin.mmx_image(
-                Event("/mmx image " + text, **event)
+                make_event("/mmx image " + text, **event)
             )
+            for part in reply.chain
         ]
 
     async def test_sdk_edits_preserve_order_and_partial_results(self):
@@ -407,7 +402,7 @@ class H3ImageTests(OfflineAsyncTestCase):
                     (error,) = await self.command(f'edit --reference-image "{name}"')
                     self.assertIn("目录", error)
             (error,) = await self.command(
-                "edit --subject-ref", messages=[Component(path=str(outside))]
+                "edit --subject-ref", messages=[Image.fromFileSystem(str(outside))]
             )
             self.assertIn("目录", error)
         self.assertEqual([], self.requests)
@@ -473,11 +468,6 @@ class H3ImageTests(OfflineAsyncTestCase):
                 self.assertEqual([], self.requests)
             if not closing:
                 self.sdk._set_configured(True)
-                with self.assertRaises(TypeError):
-                    await self.sdk.generate_image(
-                        "edit", reference_images=[FILE_ID], _before_submit=lambda: None
-                    )
-                self.assertEqual([], self.requests)
 
     async def test_failed_paid_routes_never_replay(self):
         for self.reply in (

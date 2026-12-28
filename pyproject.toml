@@ -3,15 +3,3 @@ include = ["main.py", "service_protocol.py", "mmx", "tools"]
 extraPaths = [".."]
 pythonVersion = "3.12"
 typeCheckingMode = "basic"
-
-[tool.ruff.lint]
-select = ["TID251"]
-
-[tool.ruff.lint.per-file-ignores]
-"tests/**" = ["TID251"]
-
-[tool.ruff.lint.flake8-tidy-imports.banned-api]
-"logging".msg = "只允许 from astrbot.api import logger"
-"logging.getLogger".msg = "只允许 from astrbot.api import logger"
-"loguru".msg = "只允许 from astrbot.api import logger"
-"astrbot.core.log.LogManager".msg = "只允许 from astrbot.api import logger"

@@ -1,0 +1,13 @@
+include = ["main.py", "service_protocol.py", "mmx/**/*.py", "tools/**/*.py"]
+
+[lint]
+select = ["TID251"]
+
+[lint.per-file-ignores]
+"tests/**" = ["TID251"]
+
+[lint.flake8-tidy-imports.banned-api]
+"logging".msg = "只允许 from astrbot.api import logger"
+"logging.getLogger".msg = "只允许 from astrbot.api import logger"
+"loguru".msg = "只允许 from astrbot.api import logger"
+"astrbot.core.log.LogManager".msg = "只允许 from astrbot.api import logger"

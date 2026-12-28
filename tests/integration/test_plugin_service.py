@@ -4,27 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tempfile
-import unittest
-
-from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from support import WebApiContext, plugin_modules
+from tests.integration.host import HostCase, main, new_context
 from tests.http_helpers import swap_transport
 
 
-class ServiceTests(OfflineAsyncTestCase):
+class ServiceTests(HostCase):
     async def asyncSetUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.main, _ = self.enterContext(plugin_modules(self.root))
-        self.context = WebApiContext()
-        self.plugin = self.main.Main(
+        self.context = new_context()
+        self.plugin = main.Main(
             self.context,
             {
                 "api_key": ["fake-key"],
@@ -34,7 +26,6 @@ class ServiceTests(OfflineAsyncTestCase):
                 "default_speech_voice": "configured",
             },
         )
-        self.addAsyncCleanup(self.plugin.terminate)
         self.calls = []
         self.gate = None
         self.error = None
@@ -81,7 +72,7 @@ class ServiceTests(OfflineAsyncTestCase):
         self.plugin._client._client = httpx.AsyncClient(
             transport=httpx.MockTransport(respond)
         )
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.service = self.plugin._service
         self.audio = self.plugin._plugin_data_dir / "audio.mp3"
         self.audio.write_bytes(b"audio")
@@ -100,9 +91,8 @@ class ServiceTests(OfflineAsyncTestCase):
         return Check()
 
     async def test_registration_and_local_snapshots(self):
-        self.assertEqual(
-            [(self.main.MiniMaxProtocol, self.service)], self.context.service.registrations
-        )
+        handle = await self.context.service.require("piexian/astrbot_plugin_mmx_cli_tool", "minimax", timeout=0)
+        self.assertEqual(await handle.get_status(), await self.service.get_status())
         status = await self.service.get_status()
         self.assertEqual("ready", status["state"])
         self.assertTrue(status["instance_id"])
@@ -132,7 +122,7 @@ class ServiceTests(OfflineAsyncTestCase):
             patch.object(Path, "stat", side_effect=forbidden),
             patch.object(self.plugin._client, "_resolve", side_effect=forbidden),
             patch.object(httpx.AsyncClient, "send", side_effect=forbidden),
-            patch.object(self.main, "MiniMaxClient", side_effect=forbidden),
+            patch.object(main, "MiniMaxClient", side_effect=forbidden),
         ):
             for _ in range(3):
                 self.assertTrue((await self.service.get_status())["ready"])
@@ -141,13 +131,12 @@ class ServiceTests(OfflineAsyncTestCase):
         self.assertEqual([], self.calls)
 
     async def test_initializing_missing_key_and_close_priority(self):
-        other = self.main.Main(self.context, {"api_key": []})
-        self.addAsyncCleanup(other.terminate)
+        other = main.Main(new_context(), {"api_key": []})
         svc = other._service
         self.assertEqual("initializing", (await svc.get_status())["state"])
         with self.assertRaises(TimeoutError):
             await svc.wait_ready(0)
-        await other.initialize()
+        await self.initialize(other)
         self.assertEqual("missing_api_key", (await svc.get_status())["reason"])
         with self.assertRaises(TimeoutError):
             await svc.wait_ready(0.001)
@@ -178,7 +167,7 @@ class ServiceTests(OfflineAsyncTestCase):
         self.plugin._terminate_task = asyncio.create_task(asyncio.sleep(0))
 
     async def test_wait_ready_woken_by_close(self):
-        other = self.main.Main(self.context, {})
+        other = main.Main(new_context(), {})
         self.addAsyncCleanup(other.terminate)
         waiter = asyncio.create_task(other._service.wait_ready(10))
         await asyncio.sleep(0)
@@ -326,12 +315,11 @@ class ServiceTests(OfflineAsyncTestCase):
         self.assertEqual(1, len(self.calls))
 
     async def test_multi_key_state_queries_do_not_rotate(self):
-        other = self.main.Main(self.context, {"api_key": ["fake-one", "fake-two"]})
-        self.addAsyncCleanup(other.terminate)
+        other = main.Main(new_context(), {"api_key": ["fake-one", "fake-two"]})
         await swap_transport(
             other._client, httpx.Response(200, json={"model_remains": []})
         )
-        await other.initialize()
+        await self.initialize(other)
         svc = other._service
 
         def forbidden(*args, **kwargs):
@@ -400,12 +388,11 @@ class ServiceTests(OfflineAsyncTestCase):
         )
 
     async def test_initialize_wakes_waiter_and_cannot_reactivate(self):
-        other = self.main.Main(self.context, {"api_key": ["fake"]})
-        self.addAsyncCleanup(other.terminate)
+        other = main.Main(new_context(), {"api_key": ["fake"]})
         svc = other._service
         waiter = asyncio.create_task(svc.wait_ready(1))
         await asyncio.sleep(0)
-        await other.initialize()
+        await self.initialize(other)
         self.assertEqual(await svc.get_status(), await waiter)
         await other.terminate()
         with self.assert_code("service_closed"):
@@ -416,11 +403,10 @@ class ServiceTests(OfflineAsyncTestCase):
         temporary_audio = self.plugin._cache_dir / "cached.mp3"
         temporary_audio.write_bytes(b"audio")
         await self.service.upload_file(str(temporary_audio))
-        other = self.main.Main(
-            self.context, {"api_key": ["fake"], "allow_astrbot_temp_dir": False}
+        other = main.Main(
+            new_context(), {"api_key": ["fake"], "allow_astrbot_temp_dir": False}
         )
-        self.addAsyncCleanup(other.terminate)
-        await other.initialize()
+        await self.initialize(other)
         other._client.request_json = AsyncMock(
             side_effect=AssertionError("paid request")
         )
@@ -429,7 +415,7 @@ class ServiceTests(OfflineAsyncTestCase):
         other._client.request_json.assert_not_awaited()
 
     async def test_shared_video_mode_validation_preserves_tool_hints(self):
-        tool = next(t for t in self.context.llm_tools if t.name == "mmx_generate_video")
+        tool = next(t for t in self.context.provider_manager.llm_tools.func_list if t.name == "mmx_generate_video")
         for tool_options, sdk_options in (
             (
                 {"model": "MiniMax-Hailuo-02", "lastFrame": "https://example.com/x"},
@@ -459,9 +445,8 @@ class ServiceTests(OfflineAsyncTestCase):
         self.assertEqual([], self.calls)
 
     async def test_quota_failure_drains_other_owned_requests(self):
-        other = self.main.Main(self.context, {"api_key": ["fake-one", "fake-two"]})
-        self.addAsyncCleanup(other.terminate)
-        await other.initialize()
+        other = main.Main(new_context(), {"api_key": ["fake-one", "fake-two"]})
+        await self.initialize(other)
         started = asyncio.Event()
         stopped = asyncio.Event()
 
@@ -524,20 +509,18 @@ class ServiceTests(OfflineAsyncTestCase):
                 await self.plugin.terminate()
 
     async def test_parent_review_consistent_not_ready_code(self):
-        other = self.main.Main(self.context, {"api_key": []})
-        self.addAsyncCleanup(other.terminate)
+        other = main.Main(new_context(), {"api_key": []})
         for phase in ("initializing", "unavailable"):
             if phase == "unavailable":
-                await other.initialize()
+                await self.initialize(other)
             with self.subTest(phase=phase):
                 with self.assert_code("not_ready"):
                     await other._service.search("query")
         self.assertEqual([], self.calls)
 
     async def test_set_configured_toggles_ready_and_unavailable(self):
-        other = self.main.Main(self.context, {"api_key": []})
-        self.addAsyncCleanup(other.terminate)
-        await other.initialize()
+        other = main.Main(new_context(), {"api_key": []})
+        await self.initialize(other)
         svc = other._service
         self.assertEqual("unavailable", (await svc.get_status())["state"])
         self.assertEqual("missing_api_key", (await svc.get_status())["reason"])
@@ -559,7 +542,7 @@ class ServiceTests(OfflineAsyncTestCase):
             await svc.search("query")
 
     async def test_set_configured_while_initializing_only_records_flag(self):
-        other = self.main.Main(self.context, {"api_key": []})
+        other = main.Main(new_context(), {"api_key": []})
         self.addAsyncCleanup(other.terminate)
         svc = other._service
 
@@ -571,9 +554,8 @@ class ServiceTests(OfflineAsyncTestCase):
         self.assertEqual("ready", (await svc.get_status())["state"])
 
     async def test_set_configured_ignored_while_closing_and_after_close(self):
-        other = self.main.Main(self.context, {"api_key": ["fake-key"]})
-        self.addAsyncCleanup(other.terminate)
-        await other.initialize()
+        other = main.Main(new_context(), {"api_key": ["fake-key"]})
+        await self.initialize(other)
         svc = other._service
 
         svc._begin_close()

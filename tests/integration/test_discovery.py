@@ -24,6 +24,7 @@ class DiscoveryTests(HostCase):
 
     @classmethod
     def _release_host(cls):
+        asyncio.run(cls.providers.terminate())
         cls.context._star_manager = None
         del cls.manager, cls.providers, cls.context
 

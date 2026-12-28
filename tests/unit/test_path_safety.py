@@ -6,7 +6,7 @@ import unittest
 
 from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
-from astrbot_plugin_mmx_cli_tool.mmx.utils import (  # noqa: E402
+from astrbot_plugin_mmx_cli_tool.mmx.utils import (
     _strip_file_scheme,
     resolve_data_path,
     resolve_image,

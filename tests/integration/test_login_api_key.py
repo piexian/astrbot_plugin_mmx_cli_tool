@@ -1,30 +1,25 @@
-"""登录自动获取开放平台 API Key 的 Main 层测试（MockTransport 与桩，无真实网络）。"""
+"""在真实宿主上验证登录 Key 的同步、隔离与脱敏。"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import sys
-import tempfile
 import time
 import unittest
 
-from tests.offline import OfflineAsyncTestCase
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
-
-from support import Event, WebApiContext, plugin_modules, provider_stubs  # noqa: E402
+from tests.integration.host import HostCase, event as make_event, main, new_context
 from tests.http_helpers import swap_transport
 
-from astrbot_plugin_mmx_cli_tool.mmx.errors import (  # noqa: E402
+from astrbot_plugin_mmx_cli_tool.mmx.errors import (
     ErrorCategory,
     MiniMaxError,
 )
-from astrbot_plugin_mmx_cli_tool.mmx.oauth import (  # noqa: E402
+from astrbot_plugin_mmx_cli_tool.mmx.oauth import (
     DeviceAuthInfo,
     OAuthToken,
 )
@@ -44,59 +39,41 @@ class RecordingHandler(logging.Handler):
         self.messages.append(record.getMessage())
 
 
-class LoginEvent(Event):
-    """/mmx login 区域选择会话用的事件桩。"""
-
-    def __init__(self, text: str = "") -> None:
-        super().__init__(text)
-
-    def get_sender_id(self) -> str:
-        return "admin"
-
-    async def send(self, message) -> None:
-        return None
-
-
 def fake_session_waiter(timeout):
     """直接把回复 "2"（国际站）喂给区域选择处理函数。"""
 
     def decorate(handler):
         async def run(event):
             controller = SimpleNamespace(keep=lambda *a, **k: None, stop=lambda: None)
-            await handler(controller, LoginEvent("2"))
+            await handler(controller, make_event("2"))
 
         return run
 
     return decorate
 
 
-class LoginKeyTestCase(OfflineAsyncTestCase):
+class LoginKeyTestCase(HostCase):
     """每个用例一个临时数据目录；fetch_api_key 默认返回 KEY_1。"""
 
     config: dict = {}
 
     async def asyncSetUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.enterContext(provider_stubs())
-        self.main, _ = self.enterContext(plugin_modules(self.root))
-
         self.log = RecordingHandler()
-        logger = logging.getLogger("mmx-test")
+        logger = logging.getLogger("astrbot")
         logger.addHandler(self.log)
         self.addCleanup(logger.removeHandler, self.log)
+        self.addCleanup(self.assert_keys_redacted)
 
         self.plugin = self.make_plugin()
 
     def make_plugin(self):
-        context = WebApiContext()
-        plugin = self.main.Main(context, dict(self.config))
+        context = new_context()
+        plugin = main.Main(context, dict(self.config))
         self.addAsyncCleanup(plugin.terminate)
         plugin._account.fetch_api_key = AsyncMock(return_value=KEY_1)
         return plugin
 
-    async def asyncTearDown(self):
+    def assert_keys_redacted(self):
         # 安全约束：Key 不得出现在任何日志里（断言本身不回显日志内容）
         leaked = [m for m in self.log.messages if KEY_1 in m or KEY_2 in m]
         self.assertEqual(0, len(leaked), "API Key 出现在日志中")
@@ -115,7 +92,7 @@ class LoginKeyTestCase(OfflineAsyncTestCase):
 
 class SyncLoginKeyTests(LoginKeyTestCase):
     async def test_not_logged_in_has_no_key_and_service_unavailable(self):
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
 
         self.assertFalse(await self.plugin._sync_login_key())
 
@@ -128,7 +105,7 @@ class SyncLoginKeyTests(LoginKeyTestCase):
         self.assertEqual("missing_api_key", status["reason"])
 
     async def test_first_sync_fetches_stores_and_follows_login_region(self):
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.login(region="global")
 
         self.assertTrue(await self.plugin._sync_login_key())
@@ -143,7 +120,7 @@ class SyncLoginKeyTests(LoginKeyTestCase):
         self.assertIsNone(status["reason"])
 
     async def test_second_sync_reuses_stored_key_without_fetching(self):
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.login()
         await self.plugin._sync_login_key()
         self.plugin._client.set_credentials("", CN_URL)
@@ -155,7 +132,7 @@ class SyncLoginKeyTests(LoginKeyTestCase):
 
     async def test_refetch_replaces_stored_key(self):
         self.plugin._account.fetch_api_key.side_effect = [KEY_1, KEY_2]
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.login()
         await self.plugin._sync_login_key()
 
@@ -167,7 +144,7 @@ class SyncLoginKeyTests(LoginKeyTestCase):
 
     async def test_new_login_epoch_ignores_stored_key(self):
         self.plugin._account.fetch_api_key.side_effect = [KEY_1, KEY_2]
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.login(epoch="epoch-1", region="cn")
         await self.plugin._sync_login_key()
 
@@ -181,7 +158,7 @@ class SyncLoginKeyTests(LoginKeyTestCase):
         self.assertEqual(KEY_2, self.plugin._api_key_store.load("epoch-2"))
 
     async def test_fetch_failure_clears_previous_key(self):
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.login(region="global")
         await self.plugin._sync_login_key()
         self.assertEqual("ready", (await self.plugin._service.get_status())["state"])
@@ -198,7 +175,7 @@ class SyncLoginKeyTests(LoginKeyTestCase):
         self.assertEqual("missing_api_key", status["reason"])
 
     async def test_network_error_is_logged_not_raised(self):
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.login()
         self.plugin._account.fetch_api_key.side_effect = httpx.ConnectError("offline")
 
@@ -211,17 +188,17 @@ class SyncLoginKeyTests(LoginKeyTestCase):
     async def test_initialize_reports_readiness_from_login_key(self):
         self.login(region="global")
 
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
 
         self.assertEqual("ready", (await self.plugin._service.get_status())["state"])
         self.assertEqual(KEY_1, self.plugin._client.api_key)
 
     async def test_restart_reuses_stored_key_without_fetching(self):
         self.login(region="global")
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
 
         restarted = self.make_plugin()
-        await restarted.initialize()
+        await self.initialize(restarted)
 
         restarted._account.fetch_api_key.assert_not_awaited()
         self.assertEqual(KEY_1, restarted._client.api_key)
@@ -245,7 +222,7 @@ class SyncLoginKeyTests(LoginKeyTestCase):
         client = plugin._client
         await client._client.aclose()
         client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        await plugin.initialize()
+        await self.initialize(plugin)
         self.login(plugin, region="global")
 
         self.assertTrue(await plugin._sync_login_key())
@@ -259,14 +236,14 @@ class SyncLoginKeyTests(LoginKeyTestCase):
 
 class LoginKeyCommandTests(LoginKeyTestCase):
     async def test_logout_clears_stored_key_and_client_key(self):
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.login(region="global")
         await self.plugin._sync_login_key()
         self.plugin._oauth.revoke = AsyncMock()
 
-        replies = [r async for r in self.plugin.mmx_logout(Event())]
+        replies = [r async for r in self.plugin.mmx_logout(make_event())]
 
-        self.assertIn("已退出", replies[0])
+        self.assertIn("已退出", replies[0].chain[0].text)
         self.assertIsNone(self.plugin._token_store.load())
         self.assertEqual("", self.plugin._api_key_store.load("epoch-1"))
         self.assertEqual("", self.plugin._client.api_key)
@@ -274,7 +251,7 @@ class LoginKeyCommandTests(LoginKeyTestCase):
         self.assertEqual("unavailable", (await self.plugin._service.get_status())["state"])
 
     async def test_web_logout_clears_stored_key_and_client_key(self):
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.login(region="global")
         await self.plugin._sync_login_key()
         self.plugin._oauth.revoke = AsyncMock()
@@ -307,9 +284,9 @@ class LoginKeyCommandTests(LoginKeyTestCase):
         plugin._sync_provider_source = AsyncMock()
         plugin._provider_source_state = "disabled"
 
-        with patch.object(self.main, "session_waiter", fake_session_waiter):
-            replies = [r async for r in plugin._run_login_flow(LoginEvent("login"))]
-        return replies[-1]
+        with patch.object(main, "session_waiter", fake_session_waiter):
+            replies = [r async for r in plugin._run_login_flow(make_event("login"))]
+        return replies[-1].chain[0].text
 
     async def test_login_reply_reports_auto_fetched_key(self):
         reply = await self.run_login_flow(self.plugin)
@@ -331,7 +308,7 @@ class LoginKeyCommandTests(LoginKeyTestCase):
         self.assertIn("填写 api_key", reply)
 
     async def test_web_logout_while_chat_login_fetches_key(self):
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         fetching, release = asyncio.Event(), asyncio.Event()
 
         async def late_key():
@@ -368,7 +345,7 @@ class StaticKeyTests(LoginKeyTestCase):
 
     async def test_configured_key_is_merged_into_pool_not_replaced(self):
         self.plugin._quota.info = AsyncMock(return_value={"model_remains": []})
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.assertIsNone(self.plugin._key_quota_task)  # 单 Key 不建池，也不刷额度
         self.login(region="cn")
 
@@ -401,11 +378,11 @@ class StaticKeyTests(LoginKeyTestCase):
         self.assertIn("未能自动获取 API Key", self.plugin._login_key_notice(False))
 
     async def test_logout_keeps_configured_key(self):
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.login()
         self.plugin._oauth.revoke = AsyncMock()
 
-        [r async for r in self.plugin.mmx_logout(Event())]
+        [r async for r in self.plugin.mmx_logout(make_event())]
 
         self.assertEqual("sk-static-fake", self.plugin._client.api_key)
         self.assertEqual("ready", (await self.plugin._service.get_status())["state"])
@@ -418,7 +395,7 @@ class KeyPoolTests(LoginKeyTestCase):
         await swap_transport(
             self.plugin._client, httpx.Response(200, json={"model_remains": []})
         )
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.login()
 
         self.assertTrue(await self.plugin._sync_login_key())
@@ -437,7 +414,7 @@ class KeyPoolTests(LoginKeyTestCase):
         }
         self.plugin._quota.info = AsyncMock(return_value={"model_remains": [item]})
 
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         for _ in range(50):
             if self.plugin._quota.info.await_count >= 2:
                 break
@@ -471,7 +448,7 @@ class BaseUrlOverrideTests(LoginKeyTestCase):
     config = {"base_url": "https://proxy.example.com/"}
 
     async def test_base_url_override_beats_login_region(self):
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.login(region="global")
 
         self.assertTrue(await self.plugin._sync_login_key())
@@ -480,7 +457,7 @@ class BaseUrlOverrideTests(LoginKeyTestCase):
         self.assertEqual("https://proxy.example.com", self.plugin._client.base_url)
 
     async def test_failure_falls_back_to_override_not_region_default(self):
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.login(region="global")
         self.plugin._account.fetch_api_key.side_effect = MiniMaxError(
             ErrorCategory.GENERAL, "账户接口未返回开放平台 API Key"

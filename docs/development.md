@@ -145,7 +145,7 @@ OAuth 登录（`mmx/oauth.py::OAuthClient`）：
 - 新的设备授权在 `OAuthClient._parse_token_grant` 里生成新 epoch；令牌刷新继承旧 epoch；没有 epoch 的旧登录态由 `ensure_login_epoch` 补一次并持久化。
 - 登录 Key 绑定它：`ApiKeyStore.load(login_epoch)` 对不上就视为没有，重新获取。
 - 对话会话 ID 由它派生（`mmx/llm_provider.py::stable_session_id`），换账号后不会复用旧会话。
-- 对话请求发出前比较"请求开始时的 epoch"与"当前 epoch"，不一致就抛 `MiniMaxError(AUTH, "MiniMax 账号已切换，请重试")`；401 重试也只在同一 epoch 内进行。运行时回退供应商实例在 epoch 或区域变化时被替换（第 7 节）。
+- 对话请求发出前，钩子会比较请求开始时和当前的 `login_epoch`。如果账号发生变化，钩子就抛出 `MiniMaxError` 阻止请求，Anthropic SDK 会把它包装成 `APIConnectionError`。401 重试只在同一 epoch 内进行。运行时回退供应商实例在 epoch 或区域变化时被替换（第 7 节）。
 
 ## 3. 数据与文件布局
 
@@ -249,9 +249,9 @@ LLM 工具的 JSON 形态：
 
 | 通道 | 凭据来源 | 触发刷新 | 重试 | 仍失败时 |
 |------|----------|----------|------|----------|
-| Matrix 网关（`MatrixAPI._call`） | `_matrix_credentials`，令牌临期先刷新 | `AUTH` 错误 | 强制刷新后重试一次 | 抛 `AUTH`："登录凭据已失效。" 加登录指引；无令牌也无兜底 Key 直接抛登录指引；没有其他自动重试 |
+| Matrix 网关（`MatrixAPI._call`） | `_matrix_credentials`，令牌临期先刷新 | `AUTH` 错误 | 强制刷新后按新区域重试一次 | 初始或刷新后无令牌时提示登录；二次 `AUTH` 时提示凭据失效并指引登录 |
 | 账号接口（`MiniMaxCodeAccount._signed_request`、`remains`） | 同上 | `AUTH` 错误 | 刷新一次，按新区域重算域名；单次请求超时 15 秒 | 刷新返回空令牌时提示凭据失效并指引登录；二次 `AUTH` 原样抛出；信封错误抛 `GENERAL` |
-| 对话供应商（`MiniMaxCodeProvider.text_chat`、`text_chat_stream`） | 每次请求读登录态 | anthropic `AuthenticationError`（401） | 同一 epoch 内刷新并重试一次；流式只在首个事件之前重试 | 抛原异常；请求期间 epoch 变化则抛"账号已切换" |
+| 对话供应商（`MiniMaxCodeProvider.text_chat`、`text_chat_stream`） | 每次请求读登录态 | Anthropic `AuthenticationError`（401） | 同一 epoch 内最多重发一次；流式只在首个事件前重发 | 非流式重试失败会抛出异常。流式连续两次 401 且第二次刷新成功时会空流结束 |
 
 原生 Matrix 方法和共享的 Matrix 生图路由按 `login_epoch` 绑定单次操作。上传后的检索和 401 重试只使用原登录，换号后拒绝继续。临期和 401 刷新共用 `_refresh_lock`；旧响应不能覆盖新登录，只有 `_REFRESH_FATAL_CODES` 中的错误才会清除仍匹配的令牌。
 
@@ -331,7 +331,7 @@ LLM 工具的 JSON 形态：
 3. 封装层调用放进 `try`：失败 `logger.error` 并返回 `{"ok": false, "error": "<动作>失败: <异常>"}`。解析本地路径的代码最好也放进 `try`，避免像图片工具那样把 `ValueError` 抛给 AstrBot。
 4. 产出媒体就保存到 `cache_dir`，返回本地路径，并在 `hint` 里提醒模型用本地路径发送。
 5. 仅管理员可用的工具在 `call` 开头调用 `_admin_only_result(context)`。
-6. 在 `tools/__init__.py` 导出，在 `Main.__init__` 的 `self._tools` 里实例化；同步 `tests/test_plugin_wiring.py` 里的注册数量断言，以及 README 的工具表和数量；要对外开放时再扩展服务契约和实现。
+6. 在 `tools/__init__.py` 导出，在 `Main.__init__` 的 `self._tools` 里实例化；同步 `tests/integration/test_plugin_wiring.py` 里的工具名称集合，以及 README 的工具表和数量；要对外开放时再扩展服务契约和实现。
 
 ## 7. MiniMax Code 对话通道
 
@@ -356,7 +356,7 @@ LLM 工具的 JSON 形态：
 | `conflict` | 开关开启，同 ID 源存在、不带标记、类型不是 `minimax_code` | 不写入，记录告警；工作台状态里的 `provider_source_warning` 触发弹窗 | 是（需已登录） |
 | `disabled` | 开关关闭 | 不触碰配置，需在 WebUI 手动新增 | 否 |
 
-- 状态为空串表示尚未判定：供应商 API 不可用（`llm_provider` 导入失败，如离线测试桩）或读取 AstrBot 配置失败时同步直接返回，`/mmx login` 回复"提供商源同步未完成，详见日志"。
+- 状态为空串表示尚未判定：供应商 API 不可用（`llm_provider` 导入失败）或读取 AstrBot 配置失败时同步直接返回，`/mmx login` 回复"提供商源同步未完成，详见日志"。
 - 自动与手动两种方式同时使用时，手动创建的源 ID 可能带后缀；同 ID 且类型为 `minimax_code` 的手动源视为用户自管，不被接管，也不算冲突。
 - 同步时机：`Main.initialize`、`/mmx login` 成功后、工作台扫码登录成功后。
 
@@ -413,7 +413,7 @@ LLM 工具的 JSON 形态：
 
 - 只捕获 `MiniMaxError` 与 `httpx.HTTPError`，记一条告警（只含异常描述）后继续，启动不会因账户接口不可达而中断；此时清掉内存里的 Key，已落盘的文件不删。
 - `/mmx login` 的回复里追加"未能自动获取 API Key"并提示手动填写 `api_key`（`_login_key_notice`）；工作台登录路径把任何异常都只记日志。
-- Key 不写入日志、异常信息和状态接口；告警只带 HTTP 状态码、上游错误消息或网络异常描述，不输出响应体。唯一的展示是 `/mmx quota` 沿用的前 4 位加后 4 位掩码。`tests/test_login_api_key.py::LoginKeyTestCase.asyncTearDown` 断言 Key 不出现在任何日志里。
+- Key 不写入日志、异常信息和状态接口；告警只带 HTTP 状态码、上游错误消息或网络异常描述，不输出响应体。唯一的展示是 `/mmx quota` 沿用的前 4 位加后 4 位掩码。`tests/integration/test_login_api_key.py` 断言 Key 不出现在任何日志里。
 
 ## 9. Agent Matrix 网关
 
@@ -514,38 +514,20 @@ LLM 工具的 JSON 形态：
 
 ## 12. 测试
 
-离线测试只允许连接回环地址。出站 HTTP 请求使用 `httpx.MockTransport`，后台任务即使捕获了外网异常，测试类清理时也会报错。
-
-纯测试：`python -B -m unittest discover -s tests/unit -p 'test_*.py'`，只需 httpx 0.28.1。迁移中的离线测试运行 `python -B -m unittest discover -s tests -p 'test_*.py'`。仓库目录名须为 `astrbot_plugin_mmx_cli_tool`。
-
-CI（`.github/workflows/tests.yml`）：
-
-- 推送或 PR 修改 Python 源码、`.pyi`、`metadata.yaml`、`web/`（不含 Markdown）或测试工作流时触发，也可以手动运行。
-- 离线测试使用 Python 3.12 和 httpx 0.28.1。
-- 独立的 `native-host` job 使用 PyPI 的正式版 AstrBot；三个宿主用例各用一个 Python 进程和临时 `ASTRBOT_ROOT`，不需要账号。
-
-离线桩：
-
-- `tests/support.py::plugin_modules(root)` 提供工具、消息组件、配置和 Web API 的离线替身，并在该环境中导入插件。插件数据写入 `root/plugin_data/astrbot_plugin_mmx_cli_tool/`，临时文件写入 `root/temp/`。
-- 供应商配置、注册和重载由 `tests/integration/test_provider_lifecycle.py` 和 `test_discovery.py` 使用真实宿主检查。
-- HTTP 用 `httpx.MockTransport`，常见写法是 `client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))`。`ImageAPI.save`、`VideoAPI.download`、`SpeechAPI.save`、`VisionAPI` 取 URL 图片会自己创建 `httpx.AsyncClient`，测试里必须打补丁。
-
-真实宿主测试（在安装了 `astrbot==4.30.4` 的环境中分别运行）：
+在仓库根目录运行以下命令，目录名须为 `astrbot_plugin_mmx_cli_tool`。CI 使用 Python 3.12，先运行纯单测，再安装 AstrBot 4.30.4、Anthropic 0.116.0 等依赖，在同一进程内运行集成测试。
 
 ```bash
-python -B -m unittest discover -s tests -p native_llm_payload.py -v
-python -B -m unittest discover -s tests/integration -p 'test_*.py' -v
+python -m pip install -r tests/requirements-unit.txt
+python -B -m unittest discover -s tests/unit -p 'test_*.py'
+python -m pip install -r tests/requirements-host.txt
+python -B -m unittest discover -s tests/integration -p 'test_*.py'
 ```
 
-宿主测试检查原生服务、SDK 出站 JSON、媒体权限、停止和回送。集成测试在进程内共享临时数据库，按用例清理偏好、历史与附件。
+纯单测只需 httpx 0.28.1，覆盖参数解析、额度、路径、OAuth、HTTP 和模型策略。集成测试在临时目录验证插件装配、服务重载、SDK 出站、Web API 和后台任务。新工具在 `test_plugin_wiring.py` 统一检查名称和 schema。
 
-给新指令或工具写测试：
+所有用例继承 `OfflineTestCase`、`OfflineAsyncTestCase` 或 `HostCase`。只允许连接回环地址，外部请求用 `httpx.MockTransport` 模拟。后台任务即使捕获了外网异常，测试类清理时也会报错。
 
-1. 指令：`with plugin_modules(root) as (main, tools)` 创建 `main.Main(context, {"api_key": ["k"]})`，把对应封装对象的方法换成 `AsyncMock`，再 `[r async for r in plugin.mmx_xxx(Event("/mmx xxx ..."))]` 断言产出（范例 `tests/test_plugin_wiring.py`）。解析器是纯函数，直接测 `parse_*_command`。
-2. 工具：在 `registered` 里按 `name` 找到实例，`json.loads(await tool.call(None, **kwargs))`；同时断言 `tool.parameters` 不含 `default`、`oneOf`；新增或删除工具要同步 `tests/test_plugin_wiring.py` 里的注册数量。管理员工具读取 `context.context.event.is_admin()`，需要自己构造这样的 `context`。
-3. 测试一律不得访问网络：所有出站请求走 `MockTransport` 或 `AsyncMock`；涉及密钥的测试按 `LoginKeyTestCase` 的方式断言日志里没有密钥。
-
-测试通过后，CI 安装 `tests/requirements-static.txt` 中的真实宿主和 SDK，运行 `pyright`（1.1.411，basic）和 `ruff check main.py service_protocol.py mmx tools`（0.15.13）。TID251 拦截 logging、loguru 和 AstrBot LogManager 等入口的直接导入或调用（含别名），不检查自定义变量赋值。`mmx/runtime_logs.py` 仅豁免接收日志记录所需的 logging 导入。
+测试通过后，`static-analysis` 按 `tests/requirements-static.txt` 安装固定版本的检查工具和真实宿主依赖，依次运行 `pyright` 和 `ruff check --config ruff.toml`。根目录的 `pyproject.toml` 只配置 Pyright，`ruff.toml` 是 Ruff 的唯一配置文件。TID251 可以识别禁止的日志入口及其别名，不检查自定义变量赋值。`mmx/runtime_logs.py` 只豁免接收日志记录所需的导入。
 
 ## 13. 提交、PR 与发布约定
 

@@ -1,26 +1,19 @@
 from __future__ import annotations
 
 import json
-import tempfile
-import unittest
-
-from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from support import Event, File, Record, Reply, WebApiContext, plugin_modules
+from tests.integration.host import HostCase, event as make_event, main, new_context
+from astrbot.core.message.components import File, Record, Reply
 
 
-class PluginWiringTests(OfflineAsyncTestCase):
+class PluginWiringTests(HostCase):
     async def asyncSetUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.main, self.tools = self.enterContext(plugin_modules(self.root))
-        self.context = WebApiContext()
-        self.registered = self.context.llm_tools
-        self.plugin = self.main.Main(self.context, {
+        self.context = new_context()
+        self.registered = self.context.provider_manager.llm_tools.func_list
+        self.plugin = main.Main(self.context, {
             "api_key": ["test-key"], "default_speech_voice": "configured-voice",
             "default_speech_model": "speech-2.8-hd",
         })
@@ -32,7 +25,7 @@ class PluginWiringTests(OfflineAsyncTestCase):
         self.audio.write_bytes(b"audio")
 
     async def test_default_voice_reaches_direct_and_tool_calls(self):
-        results = [item async for item in self.plugin.mmx_speech(Event(), text="你好")]
+        results = [item async for item in self.plugin.mmx_speech(make_event(), text="你好")]
         self.assertTrue(results)
         self.assertEqual("configured-voice", self.plugin._speech.synthesize.call_args.kwargs["voice"])
         tool = next(t for t in self.registered if t.name == "mmx_speech_synthesize")
@@ -41,7 +34,7 @@ class PluginWiringTests(OfflineAsyncTestCase):
         self.assertEqual("configured-voice", self.plugin._speech.synthesize.call_args.kwargs["voice"])
 
     async def test_explicit_voice_wins(self):
-        results = [item async for item in self.plugin.mmx_speech(Event(), text="你好 --voice explicit-voice")]
+        results = [item async for item in self.plugin.mmx_speech(make_event(), text="你好 --voice explicit-voice")]
         self.assertTrue(results)
         self.assertEqual("explicit-voice", self.plugin._speech.synthesize.call_args.kwargs["voice"])
         tool = next(t for t in self.registered if t.name == "mmx_speech_synthesize")
@@ -55,8 +48,8 @@ class PluginWiringTests(OfflineAsyncTestCase):
             "remains_time": 59999, "start_time": 0, "end_time": 43200000,
         }
         self.plugin._quota.info = AsyncMock(return_value={"model_remains": [item]})
-        result = [r async for r in self.plugin.mmx_quota(Event())]
-        self.assertIn("12小时额度: 已用20%（59秒后重置）", result[0])
+        result = [r async for r in self.plugin.mmx_quota(make_event())]
+        self.assertIn("12小时额度: 已用20%（59秒后重置）", result[0].chain[0].text)
         tool = next(t for t in self.registered if t.name == "mmx_check_quota")
         summary = json.loads(await tool.call(None))["models"][0]
         self.assertEqual("已用20%", summary["current"])
@@ -81,8 +74,8 @@ class PluginWiringTests(OfflineAsyncTestCase):
 
     async def test_transcription_registration_and_command_aliases(self):
         for action in ("transcribe", "recognize"):
-            results = [r async for r in self.plugin.mmx_speech(Event(f"/mmx speech {action} --file audio.mp3"))]
-            self.assertEqual(["转写结果"], results)
+            results = [r async for r in self.plugin.mmx_speech(make_event(f"/mmx speech {action} --file audio.mp3"))]
+            self.assertEqual(["转写结果"], [r.chain[0].text for r in results])
         self.plugin._speech.synthesize.assert_not_awaited()
 
     async def test_transcription_tool_arguments_and_schema(self):
@@ -95,20 +88,20 @@ class PluginWiringTests(OfflineAsyncTestCase):
         self.assertNotIn("required", tool.parameters)
 
     async def test_current_and_quoted_audio_are_resolved(self):
-        for messages in ([Record(file=str(self.audio))], [Reply(chain=[File(name="audio.mp3", file=str(self.audio))])]):
+        for messages in ([Record(file=str(self.audio))], [Reply(id="quoted", chain=[File(name="audio.mp3", file=str(self.audio))])]):
             with self.subTest(messages=messages):
-                event = Event(messages=messages)
+                event = make_event(messages=messages)
                 results = [r async for r in self.plugin.mmx_speech(event, text="transcribe")]
-                self.assertEqual(["转写结果"], results)
+                self.assertEqual(["转写结果"], [r.chain[0].text for r in results])
                 tool = next(t for t in self.registered if t.name == "mmx_speech_transcribe")
                 context = SimpleNamespace(context=SimpleNamespace(event=event))
                 self.assertTrue(json.loads(await tool.call(context))["ok"])
 
     async def test_transcription_sends_subtitle_file(self):
         self.plugin._transcription._api.transcribe.return_value = "WEBVTT\n\n字幕"
-        results = [r async for r in self.plugin.mmx_speech(Event(), text="transcribe --file audio.mp3 --response-format vtt")]
-        self.assertIsInstance(results[0][0], File)
-        path = Path(results[0][0].file_)
+        results = [r async for r in self.plugin.mmx_speech(make_event(), text="transcribe --file audio.mp3 --response-format vtt")]
+        self.assertIsInstance(results[0].chain[0], File)
+        path = Path(results[0].chain[0].file_)
         self.assertEqual(".vtt", path.suffix)
         self.assertEqual("WEBVTT\n\n字幕", path.read_text(encoding="utf-8"))
 
@@ -118,13 +111,13 @@ class PluginWiringTests(OfflineAsyncTestCase):
             result = json.loads(await tool.call(None, **kwargs))
             self.assertFalse(result["ok"])
             self.assertIn("hint", result)
-        results = [r async for r in self.plugin.mmx_speech(Event(), text="transcribe --file audio.mp3 --stream --out a.json")]
-        self.assertIn("不能同时", results[0])
+        results = [r async for r in self.plugin.mmx_speech(make_event(), text="transcribe --file audio.mp3 --stream --out a.json")]
+        self.assertIn("不能同时", results[0].chain[0].text)
         self.plugin._transcription._api.transcribe.assert_not_awaited()
         self.plugin._speech.synthesize.assert_not_awaited()
 
     async def test_tts_text_escape_keeps_reserved_words(self):
-        results = [r async for r in self.plugin.mmx_speech(Event(), text='--text "transcribe this sentence"')]
+        results = [r async for r in self.plugin.mmx_speech(make_event(), text='--text "transcribe this sentence"')]
         self.assertTrue(results)
         self.assertEqual("transcribe this sentence", self.plugin._speech.synthesize.call_args.kwargs["text"])
         self.plugin._transcription._api.transcribe.assert_not_awaited()
@@ -220,27 +213,27 @@ class PluginWiringTests(OfflineAsyncTestCase):
         replies = [
             r
             async for r in self.plugin.mmx_image(
-                Event("mmx image 一只猫 --aspect-ratio 16:9"), prompt="一只猫"
+                make_event("mmx image 一只猫 --aspect-ratio 16:9"), prompt="一只猫"
             )
         ]
         self.assertEqual("一只猫", self.plugin._image.generate.call_args.kwargs["prompt"])
         self.assertEqual(
             "16:9", self.plugin._image.generate.call_args.kwargs["aspect_ratio"]
         )
-        self.assertEqual(["https://example.com/i.png"], replies)
+        self.assertEqual(["https://example.com/i.png"], [r.chain[0].file for r in replies])
 
         self.plugin._image.generate.reset_mock()
         prefixed = [
             r
             async for r in self.plugin.mmx_image(
-                Event("/mmx image 一只猫 --aspect-ratio 16:9"), prompt="一只猫"
+                make_event("/mmx image 一只猫 --aspect-ratio 16:9"), prompt="一只猫"
             )
         ]
-        self.assertEqual(["https://example.com/i.png"], prefixed)
+        self.assertEqual(["https://example.com/i.png"], [r.chain[0].file for r in prefixed])
         self.assertEqual("16:9", self.plugin._image.generate.call_args.kwargs["aspect_ratio"])
 
-        empty = [r async for r in self.plugin.mmx_image(Event("mmx image"), prompt="")]
-        self.assertIn("用法", empty[0])
+        empty = [r async for r in self.plugin.mmx_image(make_event("mmx image"), prompt="")]
+        self.assertIn("用法", empty[0].chain[0].text)
         # 裸指令不能把子指令名 "image" 当描述去生成
         self.assertEqual(1, self.plugin._image.generate.await_count)
 
@@ -250,13 +243,13 @@ class PluginWiringTests(OfflineAsyncTestCase):
         replies = [
             r
             async for r in self.plugin.mmx_video(
-                Event("mmx video 一只猫在跳舞 --no-wait"), prompt="一只猫在跳舞"
+                make_event("mmx video 一只猫在跳舞 --no-wait"), prompt="一只猫在跳舞"
             )
         ]
         self.assertEqual(
             "一只猫在跳舞", self.plugin._video.generate.call_args.kwargs["prompt"]
         )
-        self.assertIn("task_id=t1", replies[0])
+        self.assertIn("task_id=t1", replies[0].chain[0].text)
         self.plugin._video.wait_for_completion.assert_not_awaited()
 
     async def test_search_command_reads_full_query_from_message_tail(self):
@@ -264,29 +257,29 @@ class PluginWiringTests(OfflineAsyncTestCase):
         replies = [
             r
             async for r in self.plugin.mmx_search(
-                Event("mmx search 今天 天气 怎么样"), query="今天"
+                make_event("mmx search 今天 天气 怎么样"), query="今天"
             )
         ]
         self.assertEqual("今天 天气 怎么样", self.plugin._search.query.call_args.args[0])
-        self.assertEqual(["🔍 未找到相关结果。"], replies)
+        self.assertEqual(["🔍 未找到相关结果。"], [r.chain[0].text for r in replies])
 
     async def test_vision_command_reads_prompt_from_message_tail(self):
         self.plugin._vision.describe = AsyncMock(return_value={"content": "猫"})
         with patch.object(
-            self.main,
+            main,
             "extract_image_input",
             AsyncMock(return_value=("https://example.com/i.png", False)),
         ):
             replies = [
                 r
                 async for r in self.plugin.mmx_vision(
-                    Event("mmx vision 详细 描述 这张图"), prompt="详细"
+                    make_event("mmx vision 详细 描述 这张图"), prompt="详细"
                 )
             ]
         self.assertEqual(
             "详细 描述 这张图", self.plugin._vision.describe.call_args.kwargs["prompt"]
         )
-        self.assertIn("猫", replies[0])
+        self.assertIn("猫", replies[0].chain[0].text)
 
     async def test_file_command_reads_subcommand_args_from_message_tail(self):
         self.plugin._files.upload = AsyncMock(
@@ -295,19 +288,19 @@ class PluginWiringTests(OfflineAsyncTestCase):
         replies = [
             r
             async for r in self.plugin.mmx_file(
-                Event("mmx file upload --file audio.mp3"), args="upload"
+                make_event("mmx file upload --file audio.mp3"), args="upload"
             )
         ]
         uploaded = self.plugin._files.upload.call_args.args[0]
         self.assertTrue(uploaded.endswith("audio.mp3"))
         self.assertEqual("retrieval", self.plugin._files.upload.call_args.kwargs["purpose"])
-        self.assertIn("文件上传完成", replies[0])
+        self.assertIn("文件上传完成", replies[0].chain[0].text)
 
     async def test_speech_command_reads_full_text_from_message_tail(self):
         replies = [
             r
             async for r in self.plugin.mmx_speech(
-                Event("mmx speech 你好 世界 --voice explicit-voice"), text="你好"
+                make_event("mmx speech 你好 世界 --voice explicit-voice"), text="你好"
             )
         ]
         self.assertTrue(replies)
@@ -317,6 +310,6 @@ class PluginWiringTests(OfflineAsyncTestCase):
     async def test_quota_command_reads_page_from_message_tail(self):
         self.plugin._quota.info = AsyncMock(return_value={"model_remains": []})
         replies = [
-            r async for r in self.plugin.mmx_quota(Event("mmx quota page 2"), index="page")
+            r async for r in self.plugin.mmx_quota(make_event("mmx quota page 2"), index="page")
         ]
-        self.assertIn("页码 2 不存在", replies[0])
+        self.assertIn("页码 2 不存在", replies[0].chain[0].text)

@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
 from tests.offline import OfflineAsyncTestCase, forbid_external_network
 
 # AstrBot 在首次导入时固定数据库和配置路径。
@@ -29,7 +31,7 @@ with forbid_external_network(), chdir(ROOT), patch.dict(os.environ, ENV, ASTRBOT
     from astrbot.core.star.star import StarMetadata, star_map
     from astrbot.core.utils.active_event_registry import ActiveEventRegistry, active_event_registry
     from astrbot.core.utils.plugin_scope import plugin_scope
-    from astrbot_plugin_mmx_cli_tool import main, tools
+    from astrbot_plugin_mmx_cli_tool import main as main, tools as tools
     from astrbot_plugin_mmx_cli_tool.mmx import llm_provider
 
 
@@ -80,6 +82,25 @@ class HostCase(OfflineAsyncTestCase):
         cls.enterClassContext(patch.dict(os.environ, ENV, ASTRBOT_ROOT=str(ROOT)))
         cls.enterClassContext(chdir(ROOT))
 
+        unexpected = []
+        init = httpx.AsyncClient.__init__
+
+        def reject(request):
+            unexpected.append(request.url.host)
+            raise AssertionError(f"未配置模拟响应：{request.url.host}")
+
+        def offline_client(client, **kwargs):
+            if kwargs.get("transport") is None:
+                kwargs["transport"] = httpx.MockTransport(reject)
+            init(client, **kwargs)
+
+        def check_requests():
+            if unexpected:
+                raise AssertionError(f"未配置模拟响应：{unexpected}")
+
+        cls.addClassCleanup(check_requests)
+        cls.enterClassContext(patch.object(httpx.AsyncClient, "__init__", offline_client))
+
     def setUp(self):
         super().setUp()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=ROOT)))
@@ -113,3 +134,32 @@ class HostCase(OfflineAsyncTestCase):
 
     def unpublish(self, plugin):
         plugin.context.service._remove(self.owners.pop(plugin))
+
+
+class DatabaseCase(HostCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if not Path(db_helper.db_path).resolve().is_relative_to(ROOT):
+            raise RuntimeError("宿主测试数据库必须在临时目录内")
+        cls.db = db_helper
+        cls.addClassCleanup(lambda: asyncio.run(cls.db.engine.dispose()))
+        if not cls.db.inited:
+            asyncio.run(cls.db.initialize())
+
+
+class ChatCase(DatabaseCase):
+    def setUp(self):
+        super().setUp()
+        from astrbot.core.db.chat_usage_writer import ChatUsageWriter
+
+        writer = ChatUsageWriter(self.db)
+        self.enterContext(patch.object(self.db, "chat_usage_writer", writer))
+        self.addAsyncCleanup(self._finish_requests, writer)
+
+    async def _finish_requests(self, writer):
+        from astrbot.core.db.po import ChatRequestStat
+
+        await writer.close()
+        async with self.db.engine.begin() as conn:
+            await conn.execute(ChatRequestStat.__table__.delete())

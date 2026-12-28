@@ -315,7 +315,7 @@ status = await service.get_status()
 
 ## 开发验证
 
-运行 `python -B -m unittest discover -s tests` 可检查离线业务。CI 运行离线测试，另用正式版 AstrBot 分三个独立进程检查原生服务、LLM 请求体和后台工具权限。各项检查都不需要账号，命令见[开发文档](docs/development.md#12-测试)。
+运行 `python -B -m unittest discover -s tests/unit -p 'test_*.py'` 可检查纯业务逻辑。CI 随后安装真实 AstrBot 和 Anthropic SDK，运行集成测试和静态检查。测试无需账号，命令见[开发文档](docs/development.md#12-测试)。
 
 ## 更新日志
 

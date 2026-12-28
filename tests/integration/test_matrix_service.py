@@ -2,22 +2,15 @@
 
 import asyncio
 import json
-import tempfile
-import unittest
-
-from tests.offline import OfflineAsyncTestCase
-from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 
-from support import WebApiContext, plugin_modules
+from tests.integration.host import HostCase, main, new_context
 
 
-class MatrixServiceTests(OfflineAsyncTestCase):
+class MatrixServiceTests(HostCase):
     async def asyncSetUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.main, _ = self.enterContext(plugin_modules(self.root))
         self.requests = []
         self.reply = self.respond
         self.results = [{"images": [{"image_url": "https://cdn.invalid/a.jpg"}]}]
@@ -30,11 +23,10 @@ class MatrixServiceTests(OfflineAsyncTestCase):
                 transport=httpx.MockTransport(self.dispatch), **kw
             ),
         ):
-            self.plugin = self.main.Main(
-                WebApiContext(), {"auto_create_provider_source": False}
+            self.plugin = main.Main(
+                new_context(), {"auto_create_provider_source": False}
             )
-        self.addAsyncCleanup(self.plugin.terminate)
-        await self.plugin.initialize()
+        await self.initialize(self.plugin)
         self.service = self.plugin._service
 
     async def dispatch(self, request):
@@ -160,7 +152,7 @@ class MatrixServiceTests(OfflineAsyncTestCase):
             ):
                 with (
                     self.subTest(method=method.__name__, configured=bool(keys)),
-                    self.assertRaisesRegex(self.main.MiniMaxError, "/mmx login"),
+                    self.assertRaisesRegex(main.MiniMaxError, "/mmx login"),
                 ):
                     await method(value)
         self.assertEqual([], self.requests)
@@ -220,7 +212,7 @@ class MatrixServiceTests(OfflineAsyncTestCase):
                     )
                 )
                 message = "账号已切换" if replacement else "/mmx login"
-                with self.assertRaisesRegex(self.main.MiniMaxError, message):
+                with self.assertRaisesRegex(main.MiniMaxError, message):
                     await self.service.generate_sound_effect("风")
                 self.assertEqual(expected, paths)
                 self.assertEqual(replacement, store.load())
@@ -271,7 +263,7 @@ class MatrixServiceTests(OfflineAsyncTestCase):
                     )
                 finally:
                     release.set()
-                with self.assertRaisesRegex(self.main.MiniMaxError, "账号已切换"):
+                with self.assertRaisesRegex(main.MiniMaxError, "账号已切换"):
                     await asyncio.wait_for(old_call, 2)
                 self.assertEqual(
                     [
@@ -346,7 +338,7 @@ class MatrixServiceTests(OfflineAsyncTestCase):
                     )
                     expected.append(("image_reverse_search", "Bearer rotated"))
                 else:
-                    with self.assertRaisesRegex(self.main.MiniMaxError, "账号已切换"):
+                    with self.assertRaisesRegex(main.MiniMaxError, "账号已切换"):
                         await self.service.reverse_search_image("tiny.png")
                 self.assertEqual(expected, self.sent())
 
@@ -362,7 +354,7 @@ class MatrixServiceTests(OfflineAsyncTestCase):
 
         self.reply = respond
         image = "https://cdn.invalid/img"
-        with self.assertRaisesRegex(self.main.MiniMaxError, "/mmx login"):
+        with self.assertRaisesRegex(main.MiniMaxError, "/mmx login"):
             await self.service.reverse_search_image(image)
         self.assertEqual(
             self.matches, await self.plugin._matrix.image_reverse_search(image)
@@ -402,7 +394,7 @@ class MatrixServiceTests(OfflineAsyncTestCase):
         for name in (str(outside), "link.png", "private.json"):
             with (
                 self.subTest(path=name),
-                self.assertRaises(self.main.MediaTransferError),
+                self.assertRaises(main.MediaTransferError),
             ):
                 await self.service.reverse_search_image(name)
         self.assertEqual([], self.requests)

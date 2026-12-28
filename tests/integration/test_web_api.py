@@ -1,22 +1,21 @@
-"""MCode 工作台 Web API 路由测试：契约字段、幂等、白名单与降级（全部 Mock，无真实网络）。"""
+"""通过 AstrBot 的请求上下文、真实路由和临时文件验证工作台。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import re
-import sys
-import tempfile
 import time
-import unittest
-
-from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
+from starlette.requests import Request
 
-from support import Event, FakeAstrBotConfig, UploadFile, WebApiContext, plugin_modules, web_request
+from tests.integration.host import HostCase, event, main, new_context
+from astrbot.api import AstrBotConfig
+from astrbot.api.web import PluginRequest, bind_request_context
 
 from astrbot_plugin_mmx_cli_tool.mmx.canvas_store import (
     MAX_APPLIED_OPERATIONS,
@@ -24,6 +23,7 @@ from astrbot_plugin_mmx_cli_tool.mmx.canvas_store import (
 )
 from astrbot_plugin_mmx_cli_tool.mmx.errors import ErrorCategory, MiniMaxError
 from astrbot_plugin_mmx_cli_tool.mmx.keypool import KeyPool
+from astrbot_plugin_mmx_cli_tool.mmx.web_api import MAX_ITERATE_NODES
 from astrbot_plugin_mmx_cli_tool.mmx.oauth import (
     DeviceAuthInfo,
     OAuthError,
@@ -76,24 +76,35 @@ VIDEO_QUOTA_ITEM = {
 }
 
 
-class WebApiTests(OfflineAsyncTestCase):
+class WebApiTests(HostCase):
     async def asyncSetUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.main, self.tools = self.enterContext(plugin_modules(self.root))
-        self.context = WebApiContext()
-        self.plugin = self.main.Main(
-            self.context,
-            FakeAstrBotConfig(api_key=["sk-test-key"], region="cn", thinking_effort="high"),
-        )
-        await self.plugin.initialize()
-        self.addAsyncCleanup(self.plugin.terminate)
+        self.context = new_context()
+        config = AstrBotConfig(str(self.root / "plugin.json"), default_config={
+            "api_key": ["sk-test-key"], "region": "cn", "thinking_effort": "high",
+        })
+        self.plugin = main.Main(self.context, config)
+        await self.initialize(self.plugin)
         self.web = self.plugin._web_api
-        web_request.reset()
+        self.set_request()
+
+    def set_request(self, *, query=None, body=None, uploads=None):
+        self.params = {"params": query, "json": body, "files": uploads}
+
+    def registered_route(self, route):
+        return next(api for api in self.context.registered_web_apis if api[0] == route)
 
     async def call(self, endpoint: str):
-        return await self.context.handler(f"{PREFIX}/{endpoint}")()
+        route = f"{PREFIX}/{endpoint}"
+        _, handler, (method,), _ = self.registered_route(route)
+        wire = httpx.Request(method, f"http://localhost{route}", **self.params)
+        scope = {
+            "type": "http", "method": method, "path": route, "query_string": wire.url.query,
+            "headers": [(k.lower(), v) for k, v in wire.headers.raw],
+        }
+        request = Request(scope, receive=AsyncMock(return_value={"type": "http.request", "body": wire.read()}))
+        self.addAsyncCleanup(request.close)
+        with bind_request_context(PluginRequest(request, username="tester")):
+            return await handler()
 
     def touch_cache(self, relative: str) -> Path:
         """在临时目录创建画布可引用的资产文件（add_file 要求文件真实存在）。"""
@@ -113,13 +124,13 @@ class WebApiTests(OfflineAsyncTestCase):
     async def test_close_unregisters_only_own_routes(self):
         other = ("OTHER/status", lambda: {}, ["GET"], "其他插件")
         self.context.registered_web_apis.append(other)
-        handler = self.context.handler(f"{PREFIX}/status")
+        _, handler, _, _ = self.registered_route(f"{PREFIX}/status")
         new_handler = AsyncMock(return_value={"replacement": True})
         self.context.register_web_api(f"{PREFIX}/status", new_handler, ["GET"], "新实例")
         await self.web.close()
         self.assertEqual(len(self.context.registered_web_apis), 2)
         self.assertIn(other, self.context.registered_web_apis)
-        self.assertIs(self.context.handler(f"{PREFIX}/status"), new_handler)
+        self.assertIs(self.registered_route(f"{PREFIX}/status")[1], new_handler)
         response = await handler()
         self.assertEqual(response.status_code, 503)
 
@@ -273,12 +284,12 @@ class WebApiTests(OfflineAsyncTestCase):
         }
         self.supply_plan_rows([general, legacy])
 
-        (quota,) = [reply async for reply in self.plugin.mmx_quota(Event())]
+        (quota,) = [reply.chain[0].text async for reply in self.plugin.mmx_quota(event())]
         self.assertIn("  5小时额度: ∞\n  周额度: 已用100%", quota)
-        (usage,) = [reply async for reply in self.plugin.mmx_usage(Event())]
+        (usage,) = [reply.chain[0].text async for reply in self.plugin.mmx_usage(event())]
         self.assertIn("套餐 general：5小时额度: ∞；周额度: 已用100%", usage)
         self.assertIn("套餐 legacy：剩余 48 次", usage)
-        tool = next(t for t in self.context.llm_tools if t.name == "mmx_check_quota")
+        tool = next(t for t in self.context.provider_manager.llm_tools.func_list if t.name == "mmx_check_quota")
         summary = json.loads(await tool.call(None))["models"][0]
         self.assertEqual(
             ("∞", None, "已用100%"),
@@ -307,7 +318,6 @@ class WebApiTests(OfflineAsyncTestCase):
     # ------------------------------------------------------------------ OAuth
 
     async def test_oauth_start_poll_and_logout(self):
-        import httpx
         from tests.http_helpers import swap_transport
 
         auth = DeviceAuthInfo(
@@ -332,7 +342,7 @@ class WebApiTests(OfflineAsyncTestCase):
         await swap_transport(
             self.plugin._client, httpx.Response(200, json={"model_remains": [TEXT_QUOTA_ITEM]})
         )
-        web_request.reset(body={"region": "cn"})
+        self.set_request(body={"region": "cn"})
 
         started = await self.call("oauth/start")
         self.assertEqual(started["user_code"], "ABCD-1234")
@@ -345,14 +355,14 @@ class WebApiTests(OfflineAsyncTestCase):
 
         session = self.web._login_sessions[started["session_id"]]
         await session.task
-        web_request.reset(query={"session_id": started["session_id"]})
+        self.set_request(query={"session_id": started["session_id"]})
         polled = await self.call("oauth/poll")
         self.assertEqual(polled["status"], "authorized")
         self.assertEqual(polled["region"], "cn")
         self.assertGreater(polled["expires_at"], int(time.time()))
         self.assertEqual(self.plugin._token_store.load().access_token, "access")
 
-        web_request.reset(body={})
+        self.set_request(body={})
         self.assertEqual(await self.call("oauth/logout"), {"ok": True})
         self.plugin._oauth.revoke.assert_awaited_once_with("refresh", "cn")
         self.assertIsNone(self.plugin._token_store.load())
@@ -493,7 +503,6 @@ class WebApiTests(OfflineAsyncTestCase):
 
     async def test_runtime_logs_config_http_capture_and_redaction(self):
         """工作台可在不改配置的情况下实时调节插件日志与 HTTP 日志采集并脱敏敏感信息。"""
-        import httpx
 
         # 1. 初始拉取配置与快照
         snap = await self.call("logs")
@@ -504,7 +513,7 @@ class WebApiTests(OfflineAsyncTestCase):
 
         # 2. 实时开启 headers/body 采集与 DEBUG 级别（不修改 plugin._config）
         before_cfg = dict(self.plugin._config)
-        web_request.reset(
+        self.set_request(
             body={
                 "plugin_level": "DEBUG",
                 "http_include_headers": True,
@@ -542,7 +551,7 @@ class WebApiTests(OfflineAsyncTestCase):
             await self.plugin._client._client.aclose()
             self.plugin._client._client = orig
 
-        web_request.reset(query={"category": "http"})
+        self.set_request(query={"category": "http"})
         http_snap = await self.call("logs")
         self.assertGreaterEqual(len(http_snap["entries"]), 1)
         http_entry = http_snap["entries"][0]
@@ -557,16 +566,16 @@ class WebApiTests(OfflineAsyncTestCase):
         self.assertNotIn("secret-access-token-9999", http_meta.get("response_body", ""))
 
         # 4. 非法级别被拒绝
-        web_request.reset(body={"plugin_level": "TRACE"})
+        self.set_request(body={"plugin_level": "TRACE"})
         bad = await self.call("logs/config")
         self.assertEqual(bad.status_code, 400)
 
         # 5. 清空仅 HTTP 分类
-        web_request.reset(body={"category": "http"})
+        self.set_request(body={"category": "http"})
         cleared = await self.call("logs/clear")
         self.assertTrue(cleared["ok"])
         self.assertGreaterEqual(cleared["cleared"], 1)
-        web_request.reset(query={"category": "http"})
+        self.set_request(query={"category": "http"})
         after_clear = await self.call("logs")
         self.assertEqual(after_clear["entries"], [])
 
@@ -591,7 +600,7 @@ class WebApiTests(OfflineAsyncTestCase):
         self.plugin._oauth.poll_device_token = AsyncMock(return_value=token)
         self.plugin._sync_provider_source = AsyncMock()
         self.plugin._sync_login_key = AsyncMock()
-        web_request.reset(body={"region": "global"})
+        self.set_request(body={"region": "global"})
 
         started = await self.call("oauth/start")
         session = self.web._login_sessions[started["session_id"]]
@@ -626,7 +635,7 @@ class WebApiTests(OfflineAsyncTestCase):
         self.plugin._sync_login_key = AsyncMock(
             side_effect=RuntimeError("账户接口不可达")
         )
-        web_request.reset(body={"region": "cn"})
+        self.set_request(body={"region": "cn"})
 
         started = await self.call("oauth/start")
         session = self.web._login_sessions[started["session_id"]]
@@ -649,7 +658,7 @@ class WebApiTests(OfflineAsyncTestCase):
         self.plugin._api_key_store.save("epoch-1", "sk-cp-fake-key")
         self.plugin._oauth.revoke = AsyncMock()
         self.plugin._sync_login_key = AsyncMock()
-        web_request.reset(body={})
+        self.set_request(body={})
 
         self.assertEqual(await self.call("oauth/logout"), {"ok": True})
 
@@ -705,17 +714,17 @@ class WebApiTests(OfflineAsyncTestCase):
         )
         started = await self.call("oauth/start")
         await self.web._login_sessions[started["session_id"]].task
-        web_request.reset(query={"session_id": started["session_id"]})
+        self.set_request(query={"session_id": started["session_id"]})
         self.assertEqual((await self.call("oauth/poll"))["status"], "denied")
 
-        web_request.reset(query={"session_id": "missing"})
+        self.set_request(query={"session_id": "missing"})
         response = await self.call("oauth/poll")
         self.assertEqual(response.status_code, 404)
 
     # ------------------------------------------------------------------ 配置
 
     async def test_config_effort_validates_and_updates(self):
-        web_request.reset(body={"thinking_effort": "MAX"})
+        self.set_request(body={"thinking_effort": "MAX"})
         result = await self.call("config/effort")
         self.assertEqual(result["thinking_effort"], "max")
         self.assertTrue(result["ok"])
@@ -723,11 +732,11 @@ class WebApiTests(OfflineAsyncTestCase):
         self.assertEqual(self.plugin._thinking_effort, "max")
         self.assertEqual(self.plugin._config["thinking_effort"], "max")
 
-        self.plugin._config.save_config_async = AsyncMock(return_value=False)
+        object.__setattr__(self.plugin._config, "save_config_async", AsyncMock(return_value=False))
         self.assertIs((await self.call("config/effort"))["persisted"], False)
         self.plugin._config.save_config_async.assert_awaited_once_with()
 
-        web_request.reset(body={"thinking_effort": "ultra"})
+        self.set_request(body={"thinking_effort": "ultra"})
         response = await self.call("config/effort")
         self.assertEqual(response.status_code, 400)
         self.assertEqual(self.plugin._thinking_effort, "max")
@@ -736,7 +745,7 @@ class WebApiTests(OfflineAsyncTestCase):
 
     async def test_canvas_document_round_trip_is_idempotent(self):
         self.touch_cache(".mavis/canvas/assets/a.png")
-        web_request.reset(query={"session_id": "sess_1"})
+        self.set_request(query={"session_id": "sess_1"})
         empty = await self.call("canvas/doc")
         self.assertEqual(empty["schemaVersion"], 1)
         self.assertEqual(empty["nodes"], [])
@@ -761,7 +770,7 @@ class WebApiTests(OfflineAsyncTestCase):
                 }
             ],
         }
-        web_request.reset(body={"sessionId": "sess_1", "operation": operation})
+        self.set_request(body={"sessionId": "sess_1", "operation": operation})
         mutated = await self.call("canvas/mutate")
         self.assertEqual(mutated["operationId"], "op_1")
         self.assertEqual(mutated["document"]["changeSeq"], 1)
@@ -769,7 +778,7 @@ class WebApiTests(OfflineAsyncTestCase):
         self.assertEqual(node["file"]["relativePath"], ".mavis/canvas/assets/a.png")
         self.assertEqual(node["layout"]["width"], 300)
 
-        web_request.reset(body={"sessionId": "sess_1", "operation": operation})
+        self.set_request(body={"sessionId": "sess_1", "operation": operation})
         repeated = await self.call("canvas/mutate")
         self.assertEqual(repeated["document"]["changeSeq"], 1)
         self.assertEqual(len(repeated["document"]["nodes"]), 1)
@@ -782,7 +791,7 @@ class WebApiTests(OfflineAsyncTestCase):
             "action": "comment",
             "createdAtMs": 1,
         }
-        web_request.reset(
+        self.set_request(
             body={
                 "sessionId": "sess_1",
                 "operation": {
@@ -883,18 +892,18 @@ class WebApiTests(OfflineAsyncTestCase):
                 kind=body["operation"]["mutations"]
                 or body["operation"]["schemaVersion"]
             ):
-                web_request.reset(body=body)
+                self.set_request(body=body)
                 response = await self.call("canvas/mutate")
                 self.assertEqual(response.status_code, status)
 
-        web_request.reset(query={"session_id": "../escape"})
+        self.set_request(query={"session_id": "../escape"})
         response = await self.call("canvas/doc")
         self.assertEqual(response.status_code, 400)
 
     async def test_canvas_iterate_sends_annotations_to_vlm(self):
         described = AsyncMock(return_value={"content": "建议降低边框对比度"})
         self.plugin._vision.describe = described
-        web_request.reset(
+        self.set_request(
             body={
                 "session_id": "sess_1",
                 "instruction": "保持暖色调",
@@ -961,15 +970,15 @@ class WebApiTests(OfflineAsyncTestCase):
         self.plugin._vision.describe = described
         self.plugin._static_keys = []
         self.plugin._client.set_credentials("", self.plugin._default_base_url)
-        web_request.reset(
+        self.set_request(
             body={"nodes": [self._iterate_node("node_a", "a.png", "A 图过曝")]}
         )
 
         response = await self.call("canvas/iterate")
 
         self.assertEqual(response.status_code, 503)
-        self.assertIn("api_key", response.content["message"])
-        self.assertIn("先登录账号", response.content["message"])
+        self.assertIn("api_key", json.loads(response.body)["message"])
+        self.assertIn("先登录账号", json.loads(response.body)["message"])
         described.assert_not_awaited()
 
     async def test_canvas_iterate_accepts_login_obtained_key(self):
@@ -979,7 +988,7 @@ class WebApiTests(OfflineAsyncTestCase):
         self.plugin._client.set_credentials(
             "sk-cp-fake-key", self.plugin._default_base_url
         )
-        web_request.reset(
+        self.set_request(
             body={"nodes": [self._iterate_node("node_a", "a.png", "A 图过曝")]}
         )
 
@@ -993,7 +1002,7 @@ class WebApiTests(OfflineAsyncTestCase):
             side_effect=[{"content": "结果 A"}, {"content": "结果 B"}]
         )
         self.plugin._vision.describe = described
-        web_request.reset(
+        self.set_request(
             body={
                 "instruction": "保持暖色调",
                 "nodes": [
@@ -1028,7 +1037,7 @@ class WebApiTests(OfflineAsyncTestCase):
     async def test_canvas_iterate_skips_nodes_without_annotations(self):
         described = AsyncMock(return_value={"content": "结果"})
         self.plugin._vision.describe = described
-        web_request.reset(
+        self.set_request(
             body={
                 "nodes": [
                     self._iterate_node("node_a", "a.png", "A 图过曝"),
@@ -1046,13 +1055,13 @@ class WebApiTests(OfflineAsyncTestCase):
     async def test_canvas_iterate_skipped_counts_nodes_over_limit(self):
         described = AsyncMock(return_value={"content": "结果"})
         self.plugin._vision.describe = described
-        limit = sys.modules[type(self.web).__module__].MAX_ITERATE_NODES
+        limit = MAX_ITERATE_NODES
         # 第 1 个节点无批注，超出上限的 2 个节点不会被提交
         nodes = [self._iterate_node("node_0", "0.png")] + [
             self._iterate_node(f"node_{index}", f"{index}.png", f"批注 {index}")
             for index in range(1, limit + 2)
         ]
-        web_request.reset(body={"nodes": nodes})
+        self.set_request(body={"nodes": nodes})
         result = await self.call("canvas/iterate")
         self.assertEqual(described.await_count, limit - 1)
         self.assertEqual(result["submitted"], limit - 1)
@@ -1063,7 +1072,7 @@ class WebApiTests(OfflineAsyncTestCase):
             side_effect=[{"content": "结果 A"}, RuntimeError("vlm 失败")]
         )
         self.plugin._vision.describe = described
-        web_request.reset(
+        self.set_request(
             body={
                 "nodes": [
                     self._iterate_node("node_a", "a.png", "A 图过曝"),
@@ -1083,7 +1092,7 @@ class WebApiTests(OfflineAsyncTestCase):
         self.touch_cache("a.png")
         self.touch_cache("b.png")
         preview_url = "data:image/png;base64," + "A" * 40_000
-        web_request.reset(
+        self.set_request(
             body={
                 "sessionId": "sess_preview",
                 "operation": {
@@ -1110,12 +1119,12 @@ class WebApiTests(OfflineAsyncTestCase):
         node = (await self.call("canvas/mutate"))["document"]["nodes"][0]
         self.assertEqual(node["file"]["previewUrl"], preview_url)
 
-        web_request.reset(query={"session_id": "sess_preview"})
+        self.set_request(query={"session_id": "sess_preview"})
         reloaded = await self.call("canvas/doc")
         self.assertEqual(reloaded["nodes"][0]["file"]["previewUrl"], preview_url)
 
         oversized = "https://cdn.example.com/" + "B" * 70_000
-        web_request.reset(
+        self.set_request(
             body={
                 "sessionId": "sess_preview",
                 "operation": {
@@ -1140,7 +1149,7 @@ class WebApiTests(OfflineAsyncTestCase):
             annotated["document"]["nodes"][0]["file"]["previewUrl"], preview_url
         )
         self.assertEqual(len(annotated["document"]["nodes"][0]["annotations"]), 1)
-        web_request.reset(
+        self.set_request(
             body={
                 "sessionId": "sess_oversize",
                 "operation": {
@@ -1170,7 +1179,7 @@ class WebApiTests(OfflineAsyncTestCase):
         self.touch_cache("a.png")
 
         async def add_annotation(operation_id, annotation_id, number):
-            web_request.reset(
+            self.set_request(
                 body={
                     "sessionId": "sess_numbering",
                     "operation": {
@@ -1199,7 +1208,7 @@ class WebApiTests(OfflineAsyncTestCase):
             )
             return await self.call("canvas/mutate")
 
-        web_request.reset(
+        self.set_request(
             body={
                 "sessionId": "sess_numbering",
                 "operation": {
@@ -1226,7 +1235,7 @@ class WebApiTests(OfflineAsyncTestCase):
         for index, annotation_id in enumerate(("ann_1", "ann_2", "ann_3"), start=1):
             await add_annotation(f"op_add_{index}", annotation_id, index)
 
-        web_request.reset(
+        self.set_request(
             body={
                 "sessionId": "sess_numbering",
                 "operation": {
@@ -1529,19 +1538,19 @@ class WebApiTests(OfflineAsyncTestCase):
             "operationId": "op_1",
             "mutations": [self._add_file("node_b", "a.png")],
         }
-        web_request.reset(body={"sessionId": "sess_rules", "operation": operation})
+        self.set_request(body={"sessionId": "sess_rules", "operation": operation})
         response = await self.call("canvas/mutate")
         self.assertEqual(response.status_code, 400)
-        self.assertIn("operationId", response.content["message"])
+        self.assertIn("operationId", json.loads(response.body)["message"])
 
         operation = {**operation, "operationId": "op_2"}
-        web_request.reset(body={"sessionId": "sess_rules", "operation": operation})
+        self.set_request(body={"sessionId": "sess_rules", "operation": operation})
         response = await self.call("canvas/mutate")
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.content["message"], "此文件已在画布中")
+        self.assertEqual(json.loads(response.body)["message"], "此文件已在画布中")
 
     async def test_canvas_iterate_requires_annotations(self):
-        web_request.reset(
+        self.set_request(
             body={
                 "nodes": [{"node_id": "n", "relative_path": "a.png", "annotations": []}]
             }
@@ -1573,7 +1582,7 @@ class WebApiTests(OfflineAsyncTestCase):
             ]
         )
         self.plugin._matrix_media.download_to_file = AsyncMock(side_effect=_save)
-        web_request.reset(body={"query": "暖光材质", "count": 5})
+        self.set_request(body={"query": "暖光材质", "count": 5})
         result = await self.call("tools/image-search")
         self.assertEqual(len(result["items"]), 2)
         self.assertEqual(result["downloaded"], 2)
@@ -1589,10 +1598,10 @@ class WebApiTests(OfflineAsyncTestCase):
         self.plugin._matrix.images_search_and_download = AsyncMock(
             return_value=[{"images": []}]
         )
-        web_request.reset(body={"query": "无结果"})
+        self.set_request(body={"query": "无结果"})
         empty = await self.call("tools/image-search")
         self.assertEqual(empty.status_code, 502)
-        web_request.reset(body={})
+        self.set_request(body={})
         missing = await self.call("tools/image-search")
         self.assertEqual(missing.status_code, 400)
 
@@ -1610,7 +1619,7 @@ class WebApiTests(OfflineAsyncTestCase):
                 "not-a-dict",
             ]
         )
-        web_request.reset(body={"image": "a.png"})
+        self.set_request(body={"image": "a.png"})
         result = await self.call("tools/image-reverse")
         self.assertEqual(result["matches"][0]["title"], "来源页")
         self.assertEqual(
@@ -1621,21 +1630,26 @@ class WebApiTests(OfflineAsyncTestCase):
             "a.png"
         )
 
-        upload = UploadFile("photo.PNG", b"png-bytes")
-        web_request.reset(uploads={"file": upload})
+        async def resolve(path, *, trusted_local):
+            self.assertTrue(trusted_local)
+            self.assertEqual(Path(path).read_bytes(), b"png-bytes")
+            self.assertEqual(Path(path).suffix, ".png")
+            return "https://cdn.example.com/a.png"
+
+        resolver = self.plugin._reverse_image_tool.resolve_image_url
+        resolver.side_effect = resolve
+        self.set_request(uploads={"file": ("photo.PNG", b"png-bytes")})
         uploaded = await self.call("tools/image-reverse-upload")
         self.assertEqual(uploaded["matches"][0]["link"], "https://src.example.com")
-        self.assertEqual(upload.filename, "photo.PNG")
-        self.assertFalse(upload.saved.exists())
-        self.plugin._reverse_image_tool.resolve_image_url.assert_awaited_with(
-            str(upload.saved), trusted_local=True
-        )
+        saved = Path(resolver.await_args.args[0])
+        self.assertEqual(saved.parent, self.plugin._cache_dir)
+        self.assertFalse(saved.exists())
 
-        web_request.reset(uploads={"file": UploadFile("auth.json")})
+        self.set_request(uploads={"file": ("auth.json", b"invalid")})
         rejected = await self.call("tools/image-reverse-upload")
         self.assertEqual(rejected.status_code, 415)
 
-        web_request.reset(uploads={})
+        self.set_request(uploads={})
         self.assertEqual(
             (await self.call("tools/image-reverse-upload")).status_code, 400
         )
@@ -1654,7 +1668,7 @@ class WebApiTests(OfflineAsyncTestCase):
         )
         self.plugin._matrix_media.download_to_file = AsyncMock(side_effect=_save)
 
-        web_request.reset(
+        self.set_request(
             body={
                 "kind": "music",
                 "prompt": "温暖民谣",
@@ -1671,7 +1685,7 @@ class WebApiTests(OfflineAsyncTestCase):
             "温暖民谣", "[Verse] 风", "wav"
         )
 
-        web_request.reset(body={"kind": "sfx", "prompt": "木门关闭的闷响"})
+        self.set_request(body={"kind": "sfx", "prompt": "木门关闭的闷响"})
         sfx = await self.call("tools/sfx")
         self.assertEqual(sfx["kind"], "sfx")
         self.assertEqual(sfx["format"], "mp3")
@@ -1679,7 +1693,7 @@ class WebApiTests(OfflineAsyncTestCase):
             "木门关闭的闷响"
         )
 
-        web_request.reset(body={"prompt": "abc"})
+        self.set_request(body={"prompt": "abc"})
         self.assertEqual((await self.call("tools/music")).status_code, 400)
 
         # 生成的音乐与音效会自动持久化到 plugin_data/audio_history.json，并支持查询与删除
@@ -1693,13 +1707,13 @@ class WebApiTests(OfflineAsyncTestCase):
         self.assertIsNone(refreshed["items"][0]["local_path"])
         self.assertEqual(refreshed["items"][1]["local_path"], music["local_path"])
 
-        web_request.reset(body={"id": sfx["id"]})
+        self.set_request(body={"id": sfx["id"]})
         deleted = await self.call("tools/audio-history/delete")
         self.assertTrue(deleted["ok"])
         self.assertEqual(deleted["removed"], 1)
         self.assertEqual([item["id"] for item in deleted["items"]], [music["id"]])
 
-        web_request.reset(body={"clear": True})
+        self.set_request(body={"clear": True})
         cleared = await self.call("tools/audio-history/delete")
         self.assertTrue(cleared["ok"])
         self.assertEqual(cleared["items"], [])
@@ -1709,7 +1723,7 @@ class WebApiTests(OfflineAsyncTestCase):
         initial = await self.call("ui/prefs")
         self.assertEqual(initial, {"values": {}})
 
-        web_request.reset(
+        self.set_request(
             body={
                 "values": {
                     "mcode:playground:music-lyrics-height": 268,
@@ -1734,7 +1748,7 @@ class WebApiTests(OfflineAsyncTestCase):
         )
 
         # 合并更新与删除键（None）
-        web_request.reset(
+        self.set_request(
             body={
                 "values": {
                     "mcode:playground:music-lyrics-height": 300,
@@ -1751,7 +1765,7 @@ class WebApiTests(OfflineAsyncTestCase):
         reloaded = await self.call("ui/prefs")
         self.assertEqual(reloaded["values"], updated["values"])
 
-        web_request.reset(body={"values": "not-a-dict"})
+        self.set_request(body={"values": "not-a-dict"})
         self.assertEqual((await self.call("ui/prefs/save")).status_code, 400)
 
     async def test_auth_error_from_matrix_surfaces_login_hint(self):
@@ -1761,10 +1775,10 @@ class WebApiTests(OfflineAsyncTestCase):
                 ErrorCategory.AUTH, "该功能需要 MiniMax 账号授权，请发送 /mmx login"
             )
         )
-        web_request.reset(body={"prompt": "钢琴独奏"})
+        self.set_request(body={"prompt": "钢琴独奏"})
         response = await self.call("tools/music")
         self.assertEqual(response.status_code, 401)
-        self.assertIn("/mmx login", response.content["message"])
+        self.assertIn("/mmx login", json.loads(response.body)["message"])
 
     # ------------------------------------------------------------------ 文件下载白名单
 
@@ -1783,7 +1797,7 @@ class WebApiTests(OfflineAsyncTestCase):
         )
         self.plugin._matrix_media.download_to_file = AsyncMock(side_effect=_save)
 
-        web_request.reset(body={"query": "海报", "count": 1})
+        self.set_request(body={"query": "海报", "count": 1})
         item = (await self.call("tools/image-search"))["items"][0]
         self.assertEqual(item["local_path"], Path(item["local_path"]).name)
         self.assertFalse(Path(item["local_path"]).is_absolute())
@@ -1791,7 +1805,7 @@ class WebApiTests(OfflineAsyncTestCase):
             (self.plugin._cache_dir / item["local_path"]).is_file(),
         )
 
-        web_request.reset(body={"prompt": "木门关闭的闷响"})
+        self.set_request(body={"prompt": "木门关闭的闷响"})
         sfx = await self.call("tools/sfx")
         self.assertEqual(sfx["local_path"], Path(sfx["local_path"]).name)
 
@@ -1799,13 +1813,13 @@ class WebApiTests(OfflineAsyncTestCase):
             return_value="https://cdn.example.com/a.jpg"
         )
         self.plugin._matrix.image_reverse_search = AsyncMock(return_value=[])
-        web_request.reset(body={"image": item["local_path"]})
+        self.set_request(body={"image": item["local_path"]})
         self.assertEqual((await self.call("tools/image-reverse"))["matches"], [])
         self.plugin._reverse_image_tool.resolve_image_url.assert_awaited_once_with(
             item["local_path"]
         )
 
-        web_request.reset(
+        self.set_request(
             body={
                 "sessionId": "sess_round",
                 "operation": {
@@ -1832,11 +1846,11 @@ class WebApiTests(OfflineAsyncTestCase):
         node = (await self.call("canvas/mutate"))["document"]["nodes"][0]
         self.assertEqual(node["file"]["relativePath"], item["local_path"])
 
-        web_request.reset(query={"path": item["local_path"]})
+        self.set_request(query={"path": item["local_path"]})
         served = await self.call("canvas/download")
         self.assertEqual(Path(served.path).name, item["local_path"])
 
-        web_request.reset(query={"path": item["local_path"]})
+        self.set_request(query={"path": item["local_path"]})
         temp_served = await self.call("tools/download-temp")
         self.assertEqual(Path(temp_served.path).name, item["local_path"])
 
@@ -1848,7 +1862,7 @@ class WebApiTests(OfflineAsyncTestCase):
         rejected = ("missing.png", "/tmp/astrbot_mmx_media/search_01.png")
 
         def add_file(name: str, index: int) -> None:
-            web_request.reset(
+            self.set_request(
                 body={
                     "sessionId": "sess_files",
                     "operation": {
@@ -1879,7 +1893,7 @@ class WebApiTests(OfflineAsyncTestCase):
                 add_file(name, index)
                 self.assertEqual((await self.call("canvas/mutate")).status_code, 400)
 
-        web_request.reset(query={"session_id": "sess_files"})
+        self.set_request(query={"session_id": "sess_files"})
         document = await self.call("canvas/doc")
         self.assertEqual(
             [node["file"]["relativePath"] for node in document["nodes"]], list(accepted)
@@ -1888,7 +1902,7 @@ class WebApiTests(OfflineAsyncTestCase):
     async def test_playground_demo_items_carry_no_local_path(self):
         """试验台预置与离线回退数据不得伪造 local_path，只有后端真实缓存的文件可置入画布。"""
         source = (
-            Path(__file__).resolve().parents[1]
+            Path(__file__).resolve().parents[2]
             / "web/src/components/MediaPlayground.vue"
         )
         if not source.is_file():
@@ -1906,22 +1920,22 @@ class WebApiTests(OfflineAsyncTestCase):
         data_file = self.plugin._plugin_data_dir / "auth-preview.png"
         data_file.write_bytes(b"png")
 
-        web_request.reset(query={"path": media.name})
+        self.set_request(query={"path": media.name})
         served = await self.call("tools/download-temp")
         self.assertEqual(Path(served.path), media)
         self.assertEqual(served.filename, media.name)
 
         for path in (f"../{self.root.name}/secret.txt", "/etc/passwd", "nope.png"):
             with self.subTest(path=path):
-                web_request.reset(query={"path": path})
+                self.set_request(query={"path": path})
                 self.assertEqual(
                     (await self.call("tools/download-temp")).status_code, 404
                 )
 
-        web_request.reset(query={})
+        self.set_request(query={})
         self.assertEqual((await self.call("tools/download-temp")).status_code, 400)
 
-        web_request.reset(query={"path": data_file.name})
+        self.set_request(query={"path": data_file.name})
         canvas_file = await self.call("canvas/download")
         self.assertEqual(Path(canvas_file.path), data_file)
 
@@ -1933,7 +1947,7 @@ class WebApiTests(OfflineAsyncTestCase):
         self.assertEqual(response.headers["Cache-Control"], "no-store")
         self.assertEqual(self.web.events.subscriber_count, 1)
 
-        stream = response.stream
+        stream = response.body_iterator
         self.assertEqual(await stream.__anext__(), ": mcode-events\n\n")
         self.web.events.publish(
             source="matrix_mcp",
@@ -1949,7 +1963,3 @@ class WebApiTests(OfflineAsyncTestCase):
         self.assertEqual(entry["latency_ms"], 120)
         await stream.aclose()
         self.assertEqual(self.web.events.subscriber_count, 0)
-
-
-if __name__ == "__main__":
-    unittest.main()

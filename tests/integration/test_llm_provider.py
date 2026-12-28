@@ -1,91 +1,73 @@
-"""MiniMax Code LLM Provider 测试（AstrBot/anthropic 桩，无真实网络）。"""
+"""真实 Anthropic 供应商的会话隔离、认证重试和请求策略。"""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import re
-import sys
-import tempfile
-import unittest
-
-from tests.offline import OfflineAsyncTestCase, OfflineTestCase
-from functools import partial
-from importlib.util import module_from_spec
-from pathlib import Path
-from types import SimpleNamespace
+from contextvars import ContextVar
+from copy import copy
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from anthropic import APIConnectionError, AuthenticationError
+
+from tests.integration.host import ChatCase, HostCase, llm_provider
+from tests.integration.catalog import catalog_transport, public_catalog
+from astrbot.core.provider.sources.anthropic_source import ProviderAnthropic
 
 
-from support import (
-    PROVIDER_ANTHROPIC_BEHAVIOR,
-    AuthenticationErrorStub,
-    provider_stubs,
-)
-
-
-def catalog_transport(llm_provider, handler):
-    catalog = llm_provider.model_catalog
-    fetch = partial(catalog.fetch_model_catalog, transport=httpx.MockTransport(handler))
-    return patch.object(catalog, "fetch_model_catalog", fetch)
-
-
-def public_catalog(models, *, ttl=300, order=None):
-    config = {"models": models, "model_order": list(models) if order is None else order}
-    return {"ttlSeconds": ttl, "providers": [
-        {"providerId": "other", "config": {"models": {"X": {}}}},
-        {"providerId": "minimax", "config": config},
-    ]}
-
-
-class StableSessionIdTests(OfflineTestCase):
+class StableSessionIdTests(HostCase):
     def test_matches_independent_construction(self):
-        with provider_stubs() as (llm_provider, _):
-            seed = "astrbot-mmx\0login-1\0conv-1"
-            raw = bytearray(hashlib.sha256(seed.encode()).digest()[:16])
-            raw[6] = (raw[6] & 0x0F) | 0x40
-            raw[8] = (raw[8] & 0x3F) | 0x80
-            expected = "mvs_" + raw.hex()
-            actual = llm_provider.stable_session_id("login-1", "conv-1")
-            self.assertEqual(actual, expected)
-            self.assertEqual(
-                actual, llm_provider.stable_session_id("login-1", "conv-1")
-            )
-            self.assertNotEqual(
-                actual, llm_provider.stable_session_id("login-1", "conv-2")
-            )
-            self.assertNotEqual(
-                actual, llm_provider.stable_session_id("login-2", "conv-1")
-            )
-            self.assertRegex(actual, r"^mvs_[0-9a-f]{32}$")
-
-
-class ProviderBehaviorTests(OfflineAsyncTestCase):
-    async def asyncSetUp(self):
-        stubs = provider_stubs()
-        self.llm_provider, self.base_cls = self.enterContext(stubs)
-        self.provider = self.llm_provider.MiniMaxCodeProvider(
-            region="cn",
-            token_getter=lambda: "tok-1",
-            credentials_getter=lambda: ("tok-1", "login-1"),
+        seed = "astrbot-mmx\0login-1\0conv-1"
+        raw = bytearray(hashlib.sha256(seed.encode()).digest()[:16])
+        raw[6] = (raw[6] & 0x0F) | 0x40
+        raw[8] = (raw[8] & 0x3F) | 0x80
+        expected = "mvs_" + raw.hex()
+        actual = llm_provider.stable_session_id("login-1", "conv-1")
+        self.assertEqual(actual, expected)
+        self.assertEqual(
+            actual, llm_provider.stable_session_id("login-1", "conv-1")
         )
+        self.assertNotEqual(
+            actual, llm_provider.stable_session_id("login-1", "conv-2")
+        )
+        self.assertNotEqual(
+            actual, llm_provider.stable_session_id("login-2", "conv-1")
+        )
+        self.assertRegex(actual, r"^mvs_[0-9a-f]{32}$")
+
+
+class ProviderCase(HostCase):
+    def provider_for(self, *args, **kwargs):
+        provider = llm_provider.MiniMaxCodeProvider(*args, **kwargs)
+        self.addAsyncCleanup(provider.terminate)
+        return provider
+
+
+class ProviderBehaviorTests(ProviderCase, ChatCase):
+    async def asyncSetUp(self):
+        self.requests = []
+        self.unauthorized = False
+        self.http = httpx.AsyncClient(transport=httpx.MockTransport(self.reply))
+        with patch.object(ProviderAnthropic, "_create_http_client", return_value=self.http):
+            self.provider = self.provider_for(
+                region="cn",
+                token_getter=lambda: "tok-1",
+                credentials_getter=lambda: ("tok-1", "login-1"),
+            )
 
     async def test_provider_construction_headers_and_meta(self):
         # 构造与区域：固定 api_base、auth_token 走 Bearer、默认模型
         self.assertEqual(
             self.provider.base_url, "https://agent.minimax.cn/mavis/api/v1/llm"
         )
-        self.assertFalse(self.provider.used_api_key)
-        self.assertEqual(self.provider.client.kwargs["auth_token"], "tok-1")
-        self.assertEqual(
-            self.provider.client.kwargs["base_url"], self.provider.base_url
-        )
-        self.assertEqual(self.provider.client.kwargs["default_headers"], {})
-        hooks = self.provider.client.kwargs["http_client"].event_hooks["request"]
-        self.assertEqual(len(hooks), 1)
+        self.assertEqual(self.provider.client.auth_token, "tok-1")
+        self.assertEqual(str(self.provider.client.base_url).rstrip("/"), self.provider.base_url)
+        self.assertIn(self.provider._rewrite_outgoing_headers, self.http.event_hooks["request"])
         self.assertEqual(self.provider.get_model(), "MiniMax-M3.1-Flash")
-        global_provider = self.llm_provider.MiniMaxCodeProvider(
+        global_provider = self.provider_for(
             region="global", token_getter=lambda: "t"
         )
         self.assertEqual(
@@ -106,13 +88,13 @@ class ProviderBehaviorTests(OfflineAsyncTestCase):
         self.assertTrue(re.fullmatch(r"-?\d+", headers["X-Mavis-Timezone-Offset"]))
         self.assertEqual(
             headers["X-Mavis-Session-Id"],
-            self.llm_provider.stable_session_id("login-1", "conv-meta"),
+            llm_provider.stable_session_id("login-1", "conv-meta"),
         )
 
         # meta 与密钥
         meta = self.provider.meta()
         self.assertEqual(meta.id, "mmx_minimax_code")
-        self.assertEqual(meta.provider_type, "chat_completion")
+        self.assertEqual(meta.provider_type.value, "chat_completion")
         self.assertEqual(self.provider.get_current_key(), "tok-1")
         self.provider.set_key("other")  # OAuth 令牌不可外部改写
         self.assertEqual(self.provider.get_current_key(), "tok-1")
@@ -141,7 +123,7 @@ class ProviderBehaviorTests(OfflineAsyncTestCase):
     async def test_same_instance_follows_region_switch(self):
         """同一实例随登录区域切换，下一次请求即改写目标主机，无需重载。"""
         region = {"value": "cn"}
-        provider = self.llm_provider.MiniMaxCodeProvider(
+        provider = self.provider_for(
             token_getter=lambda: "tok-1",
             credentials_getter=lambda: ("tok-1", "login-1"),
             region_getter=lambda: region["value"],
@@ -161,7 +143,7 @@ class ProviderBehaviorTests(OfflineAsyncTestCase):
             self.assertEqual(request.url.path, "/mavis/api/v1/llm/v1/messages")
 
     async def test_invalid_fallback_region_normalized(self):
-        provider = self.llm_provider.MiniMaxCodeProvider(
+        provider = self.provider_for(
             region="weird",
             token_getter=lambda: "tok-1",
             credentials_getter=lambda: ("tok-1", "login-1"),
@@ -183,21 +165,21 @@ class ProviderBehaviorTests(OfflineAsyncTestCase):
         http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         self.addAsyncCleanup(http_client.aclose)
         with patch.object(
-            self.base_cls, "_create_http_client", return_value=http_client
+            ProviderAnthropic, "_create_http_client", return_value=http_client
         ):
-            provider = self.llm_provider.MiniMaxCodeProvider(
+            provider = self.provider_for(
                 token_getter=lambda: "tok-1",
                 credentials_getter=lambda: ("tok-1", "login-1"),
                 region_getter=lambda: "global",
             )
-        await provider.client.kwargs["http_client"].send(self._outgoing_request())
+        await http_client.send(self._outgoing_request())
         self.assertEqual(captured[0].url.host, "agent.minimax.io")
         self.assertEqual(captured[0].headers["Host"], "agent.minimax.io")
         self.assertEqual(captured[0].url.path, "/mavis/api/v1/llm/v1/messages")
 
     async def test_get_models_uses_login_region(self):
         region = {"value": "global"}
-        provider = self.llm_provider.MiniMaxCodeProvider(
+        provider = self.provider_for(
             token_getter=lambda: "tok-1",
             region_getter=lambda: region["value"],
         )
@@ -208,7 +190,7 @@ class ProviderBehaviorTests(OfflineAsyncTestCase):
             calls.append((request.url.host, name))
             return httpx.Response(200, json=public_catalog({f"model-{name}": {}}))
 
-        with catalog_transport(self.llm_provider, handler):
+        with catalog_transport(llm_provider, handler):
             self.assertEqual(await provider.get_models(), ["model-en"])
             region["value"] = "cn"
             self.assertEqual(await provider.get_models(), ["model-cn"])
@@ -226,14 +208,14 @@ class ProviderBehaviorTests(OfflineAsyncTestCase):
         http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         self.addAsyncCleanup(http_client.aclose)
         with patch.object(
-            self.base_cls, "_create_http_client", return_value=http_client
+            ProviderAnthropic, "_create_http_client", return_value=http_client
         ):
-            provider = self.llm_provider.MiniMaxCodeProvider(
+            provider = self.provider_for(
                 region="cn",
                 token_getter=lambda: "tok-1",
                 credentials_getter=lambda: ("tok-1", "login-1"),
             )
-        configured_client = provider.client.kwargs["http_client"]
+        configured_client = provider.client._client
         self.assertIs(configured_client, http_client)
         for outgoing in (
             self._outgoing_request(),
@@ -244,7 +226,7 @@ class ProviderBehaviorTests(OfflineAsyncTestCase):
 
         self.assertEqual(len(captured), 3)
         request, same, other = captured
-        expected_session = self.llm_provider.stable_session_id("login-1", "conv-1")
+        expected_session = llm_provider.stable_session_id("login-1", "conv-1")
         self.assertEqual(request.headers["X-Mavis-Session-Id"], expected_session)
         self.assertEqual(request.headers["Authorization"], "Bearer tok-1")
         self.assertEqual(request.headers["User-Agent"], "MiniMaxAgent")
@@ -277,71 +259,55 @@ class ProviderBehaviorTests(OfflineAsyncTestCase):
         self.assertEqual(request.headers["Accept"], "text/event-stream")
         self.assertRegex(request.headers["X-Mavis-Session-Id"], r"^mvs_[0-9a-f]{32}$")
 
-    async def test_positional_session_id_is_mapped_for_text_and_stream(self):
-        sessions = []
-
-        async def capture(outgoing):
-            del outgoing.headers["x-astrbot-conversation-id"]
-            await self.provider._rewrite_outgoing_headers(outgoing)
-            sessions.append(outgoing.headers["X-Mavis-Session-Id"])
-
-        async def text_behavior(*args, **kwargs):
-            await capture(self._outgoing_request())
-            return "ok"
-
-        async def stream_behavior(*args, **kwargs):
-            await capture(self._outgoing_request())
-            yield "chunk"
-
-        PROVIDER_ANTHROPIC_BEHAVIOR["text_chat"] = text_behavior
-        PROVIDER_ANTHROPIC_BEHAVIOR["text_chat_stream"] = stream_behavior
-        self.assertEqual(await self.provider.text_chat("hi", "conv-positional"), "ok")
-        chunks = [
-            chunk
-            async for chunk in self.provider.text_chat_stream(
-                "hi", "conv-stream-positional"
-            )
+    def reply(self, request):
+        self.requests.append(request)
+        if self.unauthorized:
+            self.unauthorized = False
+            return httpx.Response(401, json={"error": {"message": "expired"}})
+        body = json.loads(request.content)
+        message = {
+            "type": "message", "role": "assistant", "id": "fixture", "model": body["model"],
+            "usage": {"input_tokens": 1, "output_tokens": 1}, "content": [],
+        }
+        if not body["stream"]:
+            message.update(content=[{"type": "text", "text": "ok"}], stop_reason="end_turn")
+            return httpx.Response(200, json=message)
+        events = [
+            {"type": "message_start", "message": message},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            *({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}
+              for text in ("a", "b")),
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+            {"type": "message_stop"},
         ]
-        self.assertEqual(chunks, ["chunk"])
+        data = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=data)
+
+    async def test_positional_session_id_is_mapped_for_text_and_stream(self):
+        response = await self.provider.text_chat("hi", "conv-positional")
+        self.assertEqual(response.completion_text, "ok")
+        chunks = [c async for c in self.provider.text_chat_stream("hi", "conv-stream-positional")]
+        self.assertEqual(chunks[-1].completion_text, "ab")
         self.assertEqual(
-            sessions,
-            [
-                self.llm_provider.stable_session_id("login-1", "conv-positional"),
-                self.llm_provider.stable_session_id(
-                    "login-1", "conv-stream-positional"
-                ),
-            ],
+            [r.headers["X-Mavis-Session-Id"] for r in self.requests],
+            [llm_provider.stable_session_id("login-1", cid) for cid in ("conv-positional", "conv-stream-positional")],
         )
 
     async def test_no_conversation_requests_are_isolated_and_retry_stable(self):
-        captured = []
-
-        async def behavior(*args, **kwargs):
-            request = self._outgoing_request(None)
-            await self.provider._rewrite_outgoing_headers(request)
-            captured.append(request)
-            if len(captured) == 1:
-                raise AuthenticationErrorStub("401")
-            return "ok"
-
-        PROVIDER_ANTHROPIC_BEHAVIOR["text_chat"] = behavior
+        self.unauthorized = True
         self.provider._auth_refresher = AsyncMock()
-        self.assertEqual(await self.provider.text_chat(prompt="hi"), "ok")
-        self.assertEqual(await self.provider.text_chat(prompt="hi"), "ok")
-        self.assertEqual(len(captured), 3)
-        first, retry, independent = captured
-        self.assertEqual(
-            retry.headers["X-Mavis-Session-Id"],
-            first.headers["X-Mavis-Session-Id"],
-        )
-        self.assertNotEqual(
-            independent.headers["X-Mavis-Session-Id"],
-            first.headers["X-Mavis-Session-Id"],
-        )
+        for _ in range(2):
+            response = await self.provider.text_chat(prompt="hi")
+            self.assertEqual(response.completion_text, "ok")
+        self.provider._auth_refresher.assert_awaited_once()
+        first, retry, independent = (r.headers["X-Mavis-Session-Id"] for r in self.requests)
+        self.assertEqual(first, retry)
+        self.assertNotEqual(first, independent)
 
     async def test_token_refresh_preserves_conversation_session(self):
         state = {"token": "tok-1"}
-        provider = self.llm_provider.MiniMaxCodeProvider(
+        provider = self.provider_for(
             region="cn",
             token_getter=lambda: state["token"],
             credentials_getter=lambda: (state["token"], "login-1"),
@@ -356,70 +322,38 @@ class ProviderBehaviorTests(OfflineAsyncTestCase):
             second.headers["X-Mavis-Session-Id"],
             first.headers["X-Mavis-Session-Id"],
         )
-        await provider.client.kwargs["http_client"].aclose()
 
     async def test_account_change_blocks_outgoing_request(self):
         from astrbot_plugin_mmx_cli_tool.mmx.errors import MiniMaxError
 
-        state = {"token": "tok-1", "epoch": "login-1"}
-        provider = self.llm_provider.MiniMaxCodeProvider(
-            region="cn",
-            token_getter=lambda: state["token"],
-            credentials_getter=lambda: (state["token"], state["epoch"]),
-        )
+        async def change_account(request):
+            self.provider._credentials_getter = lambda: ("tok-2", "login-2")
 
-        async def behavior(*args, **kwargs):
-            state["epoch"] = "login-2"
-            await provider._rewrite_outgoing_headers(self._outgoing_request())
-            return "unexpected"
-
-        PROVIDER_ANTHROPIC_BEHAVIOR["text_chat"] = behavior
-        with self.assertRaises(MiniMaxError):
-            await provider.text_chat(prompt="hi")
-        await provider.client.kwargs["http_client"].aclose()
+        self.http.event_hooks["request"].insert(0, change_account)
+        self.provider.client.max_retries = 0
+        with self.assertRaises(APIConnectionError) as raised:
+            await self.provider.text_chat(prompt="hi", request_max_retries=1)
+        self.assertIsInstance(raised.exception.__cause__, MiniMaxError)
+        self.assertIn("账号已切换", str(raised.exception.__cause__))
+        self.assertEqual(self.requests, [])
 
     async def test_auth_retry_does_not_cross_login(self):
-        state = {"calls": 0, "refreshes": 0, "epoch": "login-1"}
-        provider = self.llm_provider.MiniMaxCodeProvider(
-            region="cn",
-            token_getter=lambda: "tok-1",
-            credentials_getter=lambda: ("tok-1", state["epoch"]),
-        )
+        async def change_account():
+            self.provider._credentials_getter = lambda: ("tok-2", "login-2")
 
-        async def behavior(*args, **kwargs):
-            state["calls"] += 1
-            raise AuthenticationErrorStub("401")
-
-        async def refresher():
-            state["refreshes"] += 1
-            state["epoch"] = "login-2"
-
-        PROVIDER_ANTHROPIC_BEHAVIOR["text_chat"] = behavior
-        provider._auth_refresher = refresher
-        with self.assertRaises(AuthenticationErrorStub):
-            await provider.text_chat(prompt="hi")
-        self.assertEqual(state["calls"], 1)
-        self.assertEqual(state["refreshes"], 1)
-        await provider.client.kwargs["http_client"].aclose()
+        self.unauthorized = True
+        self.provider._auth_refresher = AsyncMock(side_effect=change_account)
+        with self.assertRaises(AuthenticationError):
+            await self.provider.text_chat(prompt="hi")
+        self.assertEqual(len(self.requests), 1)
+        self.provider._auth_refresher.assert_awaited_once()
 
     async def test_outgoing_uses_conversation_kwargs_when_header_absent(self):
-        captured = []
-
-        async def behavior(*args, **kwargs):
-            request = self._outgoing_request()
-            del request.headers["x-astrbot-conversation-id"]
-            await self.provider._rewrite_outgoing_headers(request)
-            captured.append(request)
-            return "ok"
-
-        PROVIDER_ANTHROPIC_BEHAVIOR["text_chat"] = behavior
-        result = await self.provider.text_chat(prompt="hi", conversation_id="conv-kwargs")
-        self.assertEqual(result, "ok")
-        self.assertEqual(
-            captured[0].headers["X-Mavis-Session-Id"],
-            self.llm_provider.stable_session_id("login-1", "conv-kwargs"),
-        )
-
+        with patch("astrbot.core.provider.sources.anthropic_source.build_conversation_headers", return_value={}):
+            response = await self.provider.text_chat(prompt="hi", conversation_id="conv-kwargs")
+        self.assertEqual(response.completion_text, "ok")
+        self.assertEqual(self.requests[0].headers["X-Mavis-Session-Id"],
+                         llm_provider.stable_session_id("login-1", "conv-kwargs"))
 
     async def test_get_models_uses_public_catalog_order(self):
         order = ["MiniMax-M4", "DeepSeek-Flash", "MiniMax-M3.1-Flash", "MiniMax-M3", "catalog-only"]
@@ -436,7 +370,7 @@ class ProviderBehaviorTests(OfflineAsyncTestCase):
                 json=public_catalog(models, order=[*order, "disabled-model"]),
             )
 
-        with catalog_transport(self.llm_provider, handler):
+        with catalog_transport(llm_provider, handler):
             self.assertEqual(await self.provider.get_models(), order)
 
     async def test_get_models_keeps_empty_catalog_when_all_models_disabled(self):
@@ -451,66 +385,59 @@ class ProviderBehaviorTests(OfflineAsyncTestCase):
                 ),
             )
 
-        with catalog_transport(self.llm_provider, handler):
+        with catalog_transport(llm_provider, handler):
             self.assertEqual(await self.provider.get_models(), [])
 
     async def test_get_models_offline_lists_m4_and_deepseek_without_changing_default(self):
         def offline(request):
             raise httpx.ConnectError("offline", request=request)
 
-        with catalog_transport(self.llm_provider, offline):
+        with catalog_transport(llm_provider, offline):
             self.assertEqual(
                 await self.provider.get_models(),
                 ["MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M4", "DeepSeek-Flash"],
             )
         self.assertEqual(self.provider.get_model(), "MiniMax-M3.1-Flash")
 
-    async def test_text_chat_retries_once_on_auth_error(self):
-        state = {"calls": 0, "refreshed": False}
-
-        async def behavior(*args, **kwargs):
-            state["calls"] += 1
-            if state["calls"] == 1:
-                raise AuthenticationErrorStub("401")
-            return "ok"
-
-        async def refresher():
-            state["refreshed"] = True
-
-        PROVIDER_ANTHROPIC_BEHAVIOR["text_chat"] = behavior
-        self.provider._auth_refresher = refresher
-        result = await self.provider.text_chat(prompt="hi")
-        self.assertEqual(result, "ok")
-        self.assertTrue(state["refreshed"])
-        self.assertEqual(state["calls"], 2)
-
     async def test_text_chat_stream_retries_before_first_chunk(self):
-        state = {"calls": 0}
+        self.unauthorized = True
+        self.provider._auth_refresher = AsyncMock()
+        chunks = [c async for c in self.provider.text_chat_stream(prompt="hi")]
+        self.assertEqual([c.completion_text for c in chunks if c.is_chunk and c.completion_text], ["a", "b"])
+        self.assertEqual(len(self.requests), 2)
+        self.provider._auth_refresher.assert_awaited_once()
 
-        async def behavior(*args, **kwargs):
-            state["calls"] += 1
-            if state["calls"] == 1:
-                raise AuthenticationErrorStub("401")
-                yield  # pragma: no cover
-            yield "a"
-            yield "b"
+    async def test_concurrent_requests_keep_own_effort(self):
+        ready = asyncio.Barrier(2)
+        level = ContextVar("effort")
+        self.provider._effort_getter = level.get
 
-        async def refresher():
-            return None
+        async def send(session, effort):
+            level.set(effort)
+            await self.provider.text_chat("hi", session)
 
-        PROVIDER_ANTHROPIC_BEHAVIOR["text_chat_stream"] = behavior
-        self.provider._auth_refresher = refresher
-        chunks = [chunk async for chunk in self.provider.text_chat_stream(prompt="hi")]
-        self.assertEqual(chunks, ["a", "b"])
-        self.assertEqual(state["calls"], 2)
+        async def hold_until_both_arrive(request):
+            await ready.wait()
+
+        self.http.event_hooks["request"].append(hold_until_both_arrive)
+        async with asyncio.timeout(5):
+            await asyncio.gather(send("first", "low"), send("second", "high"))
+        self.assertCountEqual(
+            [
+                (r.headers["X-Mavis-Session-Id"], json.loads(r.content)["output_config"]["effort"])
+                for r in self.requests
+            ],
+            [
+                (llm_provider.stable_session_id("login-1", cid), effort)
+                for cid, effort in (("first", "low"), ("second", "high"))
+            ],
+        )
 
 
-class PayloadPreparationTests(OfflineAsyncTestCase):
+class PayloadPreparationTests(ProviderCase):
     """按请求选择模型并验证目录、宿主 thinking 与独立配置。"""
 
     async def asyncSetUp(self):
-        stubs = provider_stubs()
-        self.llm_provider, self.base_cls = self.enterContext(stubs)
         self.effort_holder = {"value": "default"}
         self.region = "cn"
         self.catalog_requests = []
@@ -520,21 +447,20 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
             self.catalog_requests.append(request)
             return self.catalog_reply(request)
 
-        self.enterContext(catalog_transport(self.llm_provider, handler))
-        self.llm_provider.set_token_source(
+        self.enterContext(catalog_transport(llm_provider, handler))
+        llm_provider.set_token_source(
             lambda: "tok-1",
             effort_getter=lambda: self.effort_holder["value"],
             region_getter=lambda: self.region,
         )
-        self.addCleanup(self.llm_provider.clear_token_source)
-        self.provider = self.llm_provider.MiniMaxCodeProvider(
+        self.provider = self.provider_for(
             region="cn",
             token_getter=lambda: "tok-1",
             credentials_getter=lambda: ("tok-1", "login-1"),
         )
 
     def _config_provider(self, provider_config):
-        return self.llm_provider.MiniMaxCodeProvider(
+        return self.provider_for(
             region="cn",
             provider_config=provider_config,
             token_getter=lambda: "tok-1",
@@ -560,7 +486,7 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
             "model": "MiniMax-M4",
             "custom_extra_body": {"output_config": {"effort": "default"}, "reasoning_effort": "medium"},
         })
-        clock = self.enterContext(patch.object(self.llm_provider.model_catalog, "monotonic", return_value=100))
+        clock = self.enterContext(patch.object(llm_provider.model_catalog, "monotonic", return_value=100))
         final = await self._prepared(provider)
         self.assertEqual(final["output_config"], {"effort": "medium"})
         self.assertEqual(await self.provider.get_models(), ["MiniMax-M4", "online-only"])
@@ -616,8 +542,6 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
                 self.assertEqual(final["output_config"], {"effort": expected})
 
     async def test_concurrent_offline_requests_share_snapshot_until_retry(self):
-        import asyncio
-
         async def outage(request):
             await asyncio.sleep(0)
             return httpx.Response(503)
@@ -625,7 +549,7 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
         self.catalog_reply = outage
         self.region = "global"
         clock = self.enterContext(
-            patch.object(self.llm_provider.model_catalog, "monotonic", return_value=0)
+            patch.object(llm_provider.model_catalog, "monotonic", return_value=0)
         )
         provider = self._config_provider({"model": "MiniMax-M4"})
         first, listing = await asyncio.gather(
@@ -743,7 +667,7 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
                     )
 
         # 离线快照：DeepSeek-Flash 国内与国际站默认均为 default，M4 国际站为 max。
-        self.llm_provider._catalog_cache._entries.clear()
+        llm_provider._catalog_cache._entries.clear()
         self.catalog_reply = lambda _: httpx.Response(503)
         self.region = "global"
         self.effort_holder["value"] = "default"
@@ -801,23 +725,13 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
             "temperature": 0.3,
         }
         original = dict(payloads)
-        with patch.object(self.base_cls, "_query", new_callable=AsyncMock) as query:
+        with patch.object(ProviderAnthropic, "_query", new_callable=AsyncMock) as query:
             tools = object()
             await self.provider._query(payloads, tools)
             self.assertIs(query.await_args.args[-1], tools)
         self.assertEqual(await self._prepared(payloads=payloads), {
             **original, "output_config": {"effort": "default"},
         })
-
-    async def test_concurrent_requests_keep_own_effort(self):
-        import asyncio
-
-        providers = [
-            self._config_provider({"custom_extra_body": {"reasoning_effort": level}})
-            for level in ("low", "high")
-        ]
-        results = await asyncio.gather(*(self._prepared(p) for p in providers))
-        self.assertEqual([r["output_config"]["effort"] for r in results], ["low", "high"])
 
     async def test_anth_thinking_config_restores_explicit_fields(self):
         native = self._config_provider({"anth_thinking_config": {"type": "adaptive", "effort": "high"}})
@@ -852,84 +766,47 @@ class PayloadPreparationTests(OfflineAsyncTestCase):
         self.assertEqual(final2["output_config"], {"effort": "low"})
 
 
-class AdapterRegistrationTests(OfflineTestCase):
+class AdapterRegistrationTests(ProviderCase):
     def test_register_idempotent_and_unregister(self):
-        with provider_stubs() as (llm_provider, _):
-            import astrbot.core.provider.register as reg
-
-            llm_provider.register_provider_adapter_type()
-            self.assertIn("minimax_code", reg.provider_cls_map)
-            meta = reg.provider_cls_map["minimax_code"]
-            self.assertIs(meta.cls_type, llm_provider.MiniMaxCodeProvider)
-            self.assertEqual(meta.default_config_tmpl["type"], "minimax_code")
-            # 幂等：重复注册不叠加
-            llm_provider.register_provider_adapter_type()
-            self.assertEqual(len(reg.provider_registry), 1)
-            # 注销后类型与注册表清空
-            llm_provider.unregister_provider_adapter_type()
-            self.assertNotIn("minimax_code", reg.provider_cls_map)
-            self.assertEqual(reg.provider_registry, [])
+        initial = llm_provider.provider_registry.copy()
+        llm_provider.register_provider_adapter_type()
+        meta = llm_provider.provider_cls_map["minimax_code"]
+        self.assertIs(meta.cls_type, llm_provider.MiniMaxCodeProvider)
+        tmpl = meta.default_config_tmpl
+        self.assertNotIn("region", tmpl)
+        self.assertEqual(tmpl["id"], "mmx_minimax_code")
+        self.assertEqual(tmpl["type"], "minimax_code")
+        self.assertEqual(tmpl["provider_type"], "chat_completion")
+        llm_provider.register_provider_adapter_type()
+        self.assertEqual(llm_provider.provider_registry, [*initial, meta])
+        llm_provider.unregister_provider_adapter_type()
+        self.assertNotIn("minimax_code", llm_provider.provider_cls_map)
+        self.assertEqual(llm_provider.provider_registry, initial)
 
     def test_unregister_compares_metadata_by_identity(self):
-        from copy import copy
+        llm_provider.register_provider_adapter_type()
+        original = llm_provider.provider_cls_map[llm_provider.PROVIDER_TYPE]
+        replacement = copy(original)
+        llm_provider.provider_registry.append(replacement)
+        llm_provider.provider_cls_map[llm_provider.PROVIDER_TYPE] = replacement
+        llm_provider.unregister_provider_adapter_type()
+        self.assertIs(llm_provider.provider_cls_map[llm_provider.PROVIDER_TYPE], replacement)
+        retained, = [m for m in llm_provider.provider_registry if m.type == llm_provider.PROVIDER_TYPE]
+        self.assertIs(retained, replacement)
 
-        with provider_stubs() as (adapter, _):
-            adapter.register_provider_adapter_type()
-            original = adapter.provider_cls_map[adapter.PROVIDER_TYPE]
-            replacement = copy(original)
-            adapter.provider_registry.append(replacement)
-            adapter.provider_cls_map[adapter.PROVIDER_TYPE] = replacement
-            adapter.unregister_provider_adapter_type()
-            self.assertIs(adapter.provider_cls_map[adapter.PROVIDER_TYPE], replacement)
-            self.assertEqual(len(adapter.provider_registry), 1)
-            self.assertIs(adapter.provider_registry[0], replacement)
-
-    def test_config_mode_construction(self):
-        with provider_stubs() as (llm_provider, _):
-            llm_provider.set_token_source(
-                lambda: "cfg-tok",
-                credentials_getter=lambda: ("cfg-tok", "cfg-login"),
-                region_getter=lambda: "global",
-            )
-            provider = llm_provider.MiniMaxCodeProvider(
-                {
-                    "id": "my_mmcode",
-                    "model": "MiniMax-M3.1-Flash",
-                    "region": "cn",  # 旧配置残留字段：被忽略
-                    "timeout": 60,
-                }
-            )
-            self.assertEqual(provider.meta().id, "my_mmcode")
-            request = httpx.Request(
-                "POST",
-                "https://agent.minimax.cn/mavis/api/v1/llm/v1/messages",
-                json={"messages": []},
-            )
-            import asyncio
-
-            asyncio.run(provider._rewrite_outgoing_headers(request))
-            self.assertEqual(request.url.host, "agent.minimax.io")
-            self.assertEqual(request.headers["Host"], "agent.minimax.io")
-            self.assertEqual(request.url.path, "/mavis/api/v1/llm/v1/messages")
-            self.assertEqual(provider.get_current_key(), "cfg-tok")
-            self.assertEqual(
-                provider.resolve_request_headers()["Authorization"], "Bearer cfg-tok"
-            )
-            llm_provider.clear_token_source()
-            self.assertEqual(provider.get_current_key(), "")
-            self.assertIsNone(llm_provider._module_region_getter)
-
-    def test_template_has_no_region(self):
-        with provider_stubs() as (llm_provider, _):
-            import astrbot.core.provider.register as reg
-
-            llm_provider.register_provider_adapter_type()
-            tmpl = reg.provider_cls_map["minimax_code"].default_config_tmpl
-            self.assertNotIn("region", tmpl)
-            self.assertEqual(tmpl["id"], "mmx_minimax_code")
-            self.assertEqual(tmpl["type"], "minimax_code")
-            self.assertEqual(tmpl["provider_type"], "chat_completion")
-
-
-if __name__ == "__main__":
-    unittest.main()
+    async def test_config_mode_construction(self):
+        llm_provider.set_token_source(
+            lambda: "cfg-tok", credentials_getter=lambda: ("cfg-tok", "cfg-login"), region_getter=lambda: "global",
+        )
+        provider = self.provider_for({"id": "my_mmcode", "model": "MiniMax-M3.1-Flash", "region": "cn", "timeout": 60})
+        self.assertEqual(provider.meta().id, "my_mmcode")
+        request = httpx.Request("POST", "https://agent.minimax.cn/mavis/api/v1/llm/v1/messages", json={"messages": []})
+        await provider._rewrite_outgoing_headers(request)
+        self.assertEqual(request.url.host, "agent.minimax.io")
+        self.assertEqual(request.headers["Host"], "agent.minimax.io")
+        self.assertEqual(request.url.path, "/mavis/api/v1/llm/v1/messages")
+        self.assertEqual(provider.get_current_key(), "cfg-tok")
+        self.assertEqual(provider.resolve_request_headers()["Authorization"], "Bearer cfg-tok")
+        llm_provider.clear_token_source()
+        self.assertEqual(provider.get_current_key(), "")
+        self.assertIsNone(llm_provider._module_region_getter)

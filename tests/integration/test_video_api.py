@@ -3,16 +3,12 @@
 from __future__ import annotations
 
 import json
-import tempfile
-import unittest
-
-from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 
-from support import Event, MediaCommandEvent, WebApiContext, plugin_modules
+from tests.integration.host import HostCase, delivery, event as make_event, main, new_context
 
 CN = "https://api.minimax.cn"
 GLOBAL = "https://api.minimax.io"
@@ -26,10 +22,8 @@ V2_QUERY = f"/v2/query/video_generation/{TASK}"
 V1_QUERY = f"/v1/query/video_generation?task_id={TASK}"
 
 
-class VideoTests(OfflineAsyncTestCase):
+class VideoTests(HostCase):
     async def asyncSetUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.main, _ = self.enterContext(plugin_modules(root))
         self.requests = []
         self.statuses = []
         self.flat = False
@@ -41,7 +35,7 @@ class VideoTests(OfflineAsyncTestCase):
         self.plugin = await self.start_plugin()
         self.api = self.plugin._video
         self.sdk = self.plugin._service
-        self.tools = {tool.name: tool for tool in self.plugin.context.llm_tools}
+        self.tools = {tool.name: tool for tool in self.plugin.context.provider_manager.llm_tools.func_list}
 
     async def start_plugin(self, **defaults):
         config = {
@@ -49,9 +43,8 @@ class VideoTests(OfflineAsyncTestCase):
             "default_video_model": H3 + "-Lite", "default_video_sef_model": H3 + "-Max",
             "default_video_subject_model": "", **defaults,
         }
-        plugin = self.main.Main(WebApiContext(), config)
-        self.addAsyncCleanup(plugin.terminate)
-        await plugin.initialize()
+        plugin = main.Main(new_context(), config)
+        await self.initialize(plugin)
         return plugin
 
     def respond(self, request):
@@ -232,24 +225,24 @@ class VideoTests(OfflineAsyncTestCase):
                 result = json.loads(await self.tools["mmx_generate_video"].call(None, prompt="bad", **options))
                 self.assertFalse(result["ok"])
                 self.assertIn(message, result["error"])
-                replies = [r async for r in self.plugin.mmx_video(Event("mmx video bad " + flag))]
-                self.assertIn(message, replies[0])
+                replies = [r async for r in self.plugin.mmx_video(make_event("mmx video bad " + flag))]
+                self.assertIn(message, replies[0].chain[0].text)
         self.assert_urls()
 
     async def test_command_default_last_frame_polls_then_delivers_file(self):
-        event = MediaCommandEvent(f"mmx video scene --last-frame {IMAGE} --duration 4 --resolution 480P --ratio 4:3")
+        event = make_event(f"mmx video scene --last-frame {IMAGE} --duration 4 --resolution 480P --ratio 4:3")
         replies = [r async for r in self.plugin.mmx_video(event)]
         self.assertEqual(1, len(replies))
-        self.assertIn("后台", replies[0])
+        self.assertIn("后台", replies[0].chain[0].text)
         self.assert_urls()
-        await event.background_task
+        result = await delivery(event)
         self.assert_urls(("POST", CN + "/v2/video_generation"), ("GET", CN + V2_QUERY), ("GET", CDN))
         self.assertEqual({
             "model": H3 + "-Lite", "duration": 4, "resolution": "480P", "ratio": "adaptive",
             "content": [{"type": "text", "text": "scene"},
                         {"type": "image_url", "role": "last_frame", "image_url": {"url": IMAGE}}],
         }, json.loads(self.requests[0].content))
-        path = Path(event.sent[0][0].file)
+        path = Path(result.chain[0].file)
         self.assertEqual(self.plugin._cache_dir, path.parent)
         self.assertEqual(b"video-fixture", path.read_bytes())
 
@@ -305,8 +298,8 @@ class VideoTests(OfflineAsyncTestCase):
         self.plugin._client.set_credentials("test-key", GLOBAL)
         model = H3 + "-NC"
         command = f"mmx video scene --model {model} --resolution 480P --duration 7 --ratio 3:4 --no-wait"
-        replies = [r async for r in self.plugin.mmx_video(Event(command))]
-        self.assertIn(f"model={model}", replies[0])
+        replies = [r async for r in self.plugin.mmx_video(make_event(command))]
+        self.assertIn(f"model={model}", replies[0].chain[0].text)
         options = {"model": model, "resolution": "480P", "duration": 7, "ratio": "3:4"}
         tool = self.tools["mmx_generate_video"]
         submitted = json.loads(await tool.call(None, prompt="scene", noWait=True, **options))
@@ -322,7 +315,7 @@ class VideoTests(OfflineAsyncTestCase):
 
     async def test_empty_specific_defaults_keep_v1_through_delivery(self):
         plugin = await self.start_plugin(default_video_sef_model="")
-        tool = next(t for t in plugin.context.llm_tools if t.name == "mmx_generate_video")
+        tool = next(t for t in plugin.context.provider_manager.llm_tools.func_list if t.name == "mmx_generate_video")
         for options, fields in (
             ({"firstFrame": IMAGE, "lastFrame": IMAGE}, {"first_frame_image": IMAGE, "last_frame_image": IMAGE}),
             ({"subjectImage": IMAGE}, {"subject_reference": [{"type": "character", "image": [IMAGE]}]}),

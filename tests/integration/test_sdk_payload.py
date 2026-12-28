@@ -1,42 +1,17 @@
 """使用真实 AstrBot 和 Anthropic SDK，在本地传输层检查请求体。"""
 
 import json
-import os
-import subprocess
-import sys
-import tempfile
-import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from anthropic import BadRequestError
 
-from tests.offline import OfflineAsyncTestCase
-from test_llm_provider import catalog_transport, public_catalog
+from tests.integration.catalog import catalog_transport, public_catalog
+from tests.integration.host import ChatCase, llm_provider
 
 
-class NativePayloadTests(OfflineAsyncTestCase):
-    def test_per_call_model_and_region_on_wire(self):
-        # Windows 上要等宿主进程释放 SQLite 句柄，才能删除临时目录。
-        with tempfile.TemporaryDirectory() as root:
-            env = {
-                **os.environ,
-                "ASTRBOT_ROOT": root,
-                "HOME": root,
-                "USERPROFILE": root,
-                "PYTHONPATH": os.pathsep.join(os.path.abspath(p) for p in sys.path),
-            }
-            subprocess.run(
-                [sys.executable, "-B", str(Path(__file__).resolve()), "NativePayloadTests.check_payloads"],
-                cwd=root,
-                env=env,
-                check=True,
-            )
-
-    async def check_payloads(self):
-        from anthropic import BadRequestError, _base_client
-        from astrbot_plugin_mmx_cli_tool.mmx import llm_provider
-
+class NativePayloadTests(ChatCase):
+    async def test_per_call_model_and_region_on_wire(self):
         catalog_regions = []
 
         def catalog_reply(request):
@@ -52,15 +27,14 @@ class NativePayloadTests(OfflineAsyncTestCase):
             )
 
         self.enterContext(catalog_transport(llm_provider, catalog_reply))
-        sdk_http = getattr(_base_client, "httpx2", None) or _base_client.httpx
         requests = []
 
         def capture(request):
             requests.append((request.url, json.loads(request.content)))
-            return sdk_http.Response(400, json={"error": {"message": "local capture"}})
+            return httpx.Response(400, json={"error": {"message": "local capture"}})
 
         client = await self.enterAsyncContext(
-            sdk_http.AsyncClient(transport=sdk_http.MockTransport(capture))
+            httpx.AsyncClient(transport=httpx.MockTransport(capture))
         )
         output_format = {"type": "json_schema", "schema": {"type": "object"}}
         extra = {"thinking": {"type": "disabled"}, "output_config": {"format": output_format}}
@@ -78,6 +52,8 @@ class NativePayloadTests(OfflineAsyncTestCase):
                 effort_getter=lambda: level,
                 token_getter=lambda: "local-test-token",
             )
+
+        self.addAsyncCleanup(provider.terminate)
 
         def with_effort(effort):
             return {"output_config": {"format": output_format, "effort": effort}}
@@ -110,7 +86,3 @@ class NativePayloadTests(OfflineAsyncTestCase):
                     policy_fields = ("thinking", "output_config", "reasoning_effort")
                     self.assertEqual({k: body[k] for k in policy_fields if k in body}, expected)
         self.assertEqual(catalog_regions, ["cn", "en"])
-
-
-if __name__ == "__main__":
-    unittest.main()

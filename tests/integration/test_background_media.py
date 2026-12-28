@@ -8,8 +8,8 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from tests.integration.host import ROOT, HostCase, new_context
-from astrbot.core import db_helper, sp
+from tests.integration.host import DatabaseCase, new_context
+from astrbot.core import sp
 from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
 from astrbot.core.db.po import Attachment, PlatformMessageHistory, Preference
 from astrbot.core.platform.sources.webchat.webchat_adapter import WebChatAdapter
@@ -23,25 +23,23 @@ from astrbot_plugin_mmx_cli_tool.main import Main
 MP3 = (b"\xff\xfb\x90\x00" + bytes(413)) * 3
 
 
-class HostChecks(HostCase):
+class HostChecks(DatabaseCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        if not Path(db_helper.db_path).resolve().is_relative_to(ROOT):
-            raise RuntimeError("宿主测试数据库必须在临时目录内")
-        cls.db = db_helper
-        cls.addClassCleanup(lambda: asyncio.run(cls._close_database()))
-        asyncio.run(cls.db.initialize())
+        cls.addClassCleanup(lambda: asyncio.run(sp.close()))
         asyncio.run(sp.initialize())
         cls.adapter = WebChatAdapter({}, {}, asyncio.Queue())
         cls.context = new_context(platforms=[cls.adapter])
+        cls.addClassCleanup(cls._release_host)
 
     @classmethod
-    async def _close_database(cls):
+    def _release_host(cls):
         try:
-            await sp.close()
+            asyncio.run(cls.context.provider_manager.terminate())
         finally:
-            await cls.db.engine.dispose()
+            asyncio.run(cls.adapter.terminate())
+            del cls.context, cls.adapter
 
     async def _reset_database(self):
         await sp.flush()

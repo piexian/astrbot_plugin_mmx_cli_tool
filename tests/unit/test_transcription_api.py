@@ -11,11 +11,11 @@ import httpx
 
 from tests.http_helpers import Chunks
 
-from astrbot_plugin_mmx_cli_tool.mmx.apis.transcription import (  # noqa: E402
+from astrbot_plugin_mmx_cli_tool.mmx.apis.transcription import (
     SpeechToTextAPI, TranscriptionOptions, validate_audio_size,
 )
-from astrbot_plugin_mmx_cli_tool.mmx.client import MiniMaxClient  # noqa: E402
-from astrbot_plugin_mmx_cli_tool.mmx.errors import ErrorCategory, MiniMaxError  # noqa: E402
+from astrbot_plugin_mmx_cli_tool.mmx.client import MiniMaxClient
+from astrbot_plugin_mmx_cli_tool.mmx.errors import ErrorCategory, MiniMaxError
 
 
 def event(index=0, delta="", finish=False, **extra):
