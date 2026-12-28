@@ -22,6 +22,7 @@ import httpx
 
 from astrbot.api import AstrBotConfig, FunctionTool, logger, star
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.star import service_contract
 from astrbot.core.message import components as Comp
 from astrbot.core.message.components import Record, Video
 from astrbot.core.resource_settings import tool_ref
@@ -114,6 +115,8 @@ from .tools import (
 from .tools.image_reverse_tools import format_reverse_results
 from .tools.image_search_tools import search_and_download
 from .tools.video_tools import wait_and_download_video
+
+service_contract("minimax")(MiniMaxProtocol)
 
 
 #: 刷新令牌被服务端明确拒绝的错误码（仅这些才清除本地登录态）

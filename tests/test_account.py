@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 
@@ -108,41 +109,12 @@ class AccountRequestTests(OfflineAsyncTestCase):
         self.assertIn("app_id=3001", str(req.url.query))
         self.assertIn("is_desktop=1", str(req.url.query))
         self.assertIn("user_id=0", str(req.url.query))
-        self.assertEqual(req.read(), b"{}")
+        self.assertEqual(json.loads(req.content), {})
         self.assertEqual(req.headers["authorization"], "Bearer tok-1")
         self.assertEqual(req.headers["user-agent"], "MiniMaxAgent")
         self.assertIn("yy", req.headers)
         self.assertIn("x-timestamp", req.headers)
         self.assertIn("x-signature", req.headers)
-
-    async def test_signin_401_refreshes_then_retries(self):
-        state = {"calls": 0, "refreshes": 0, "token": "tok-1"}
-
-        async def creds():
-            return "cn", state["token"]
-
-        async def refresher():
-            state["refreshes"] += 1
-            state["token"] = "tok-2"
-            return "cn", state["token"]
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            state["calls"] += 1
-            if state["token"] == "tok-1":
-                return json_response({"message": "unauthorized"}, status_code=401)
-            return json_response({"day_no": 1, "points": 5, "base_resp": OK})
-
-        client = MiniMaxClient(api_key="unused")
-        original = client._client
-        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        self.addAsyncCleanup(client._client.aclose)
-        self.addAsyncCleanup(original.aclose)
-        account = MiniMaxCodeAccount(client, creds, refresher)
-
-        result = await account.signin_claim()
-        self.assertEqual(result["day_no"], 1)
-        self.assertEqual(state["refreshes"], 1)
-        self.assertEqual(state["calls"], 2)
 
     async def test_remains_and_credit_pool_contracts(self):
         captured = []

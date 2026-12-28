@@ -250,7 +250,7 @@ LLM 工具的 JSON 形态：
 | 通道 | 凭据来源 | 触发刷新 | 重试 | 仍失败时 |
 |------|----------|----------|------|----------|
 | Matrix 网关（`MatrixAPI._call`） | `_matrix_credentials`，令牌临期先刷新 | `AUTH` 错误 | 强制刷新后重试一次 | 抛 `AUTH`："登录凭据已失效。" 加登录指引；无令牌也无兜底 Key 直接抛登录指引；没有其他自动重试 |
-| 账号接口（`MiniMaxCodeAccount._signed_request`、`remains`） | 同上 | `AUTH` 错误 | 同上，区域变化时重算域名；单次请求超时 15 秒 | 同上；信封错误（`base_resp.status_code` 或 `statusInfo.code` 非 0）抛 `GENERAL` |
+| 账号接口（`MiniMaxCodeAccount._signed_request`、`remains`） | 同上 | `AUTH` 错误 | 刷新一次，按新区域重算域名；单次请求超时 15 秒 | 刷新返回空令牌时提示凭据失效并指引登录；二次 `AUTH` 原样抛出；信封错误抛 `GENERAL` |
 | 对话供应商（`MiniMaxCodeProvider.text_chat`、`text_chat_stream`） | 每次请求读登录态 | anthropic `AuthenticationError`（401） | 同一 epoch 内刷新并重试一次；流式只在首个事件之前重试 | 抛原异常；请求期间 epoch 变化则抛"账号已切换" |
 
 原生 Matrix 方法和共享的 Matrix 生图路由按 `login_epoch` 绑定单次操作。上传后的检索和 401 重试只使用原登录，换号后拒绝继续。临期和 401 刷新共用 `_refresh_lock`；旧响应不能覆盖新登录，只有 `_REFRESH_FATAL_CODES` 中的错误才会清除仍匹配的令牌。
@@ -571,7 +571,7 @@ PR：
 | 指令或用法 | `README.md`、`docs/commands.md`、`.astrbot-plugin/i18n/zh-CN.json`（涉及的命令） |
 | 配置项 | `_conf_schema.json`（含 `hint`）、README 的配置表 |
 | 内部机制、安全规则 | 本文档 |
-| 插件间服务 | `service_protocol.py`、`contract/minimax/__init__.pyi`、`mmx/plugin_service.py`、`docs/plugin-api.md` |
+| 插件间服务 | `service_protocol.py`、`mmx/plugin_service.py`、`docs/plugin-api.md` |
 | 发布 | `CHANGELOG.md`（`## <版本> - <日期>` 加要点）、`metadata.yaml` 的 `version` |
 
 版本号：`chore: bump 0.7.1` 一次改了 `CHANGELOG.md`、`metadata.yaml`、`web/package.json`；也有功能提交顺带升版本（如 `feat: ... bump 0.6.0`）。

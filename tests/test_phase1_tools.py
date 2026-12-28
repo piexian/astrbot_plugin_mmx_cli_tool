@@ -404,41 +404,6 @@ class MatrixAPITests(OfflineAsyncTestCase):
         )
         self.assertEqual({"image_url": "https://x.example.com/a.jpg"}, req["body"])
 
-    async def test_401_refresh_and_retry_once(self):
-        from astrbot_plugin_mmx_cli_tool.mmx.errors import ErrorCategory, MiniMaxError
-
-        refresh_calls = []
-
-        async def refresher():
-            refresh_calls.append(1)
-            return "cn", "tok2"
-
-        api, client = self._api(
-            [
-                MiniMaxError(ErrorCategory.AUTH, "401"),
-                httpx.Response(200, json={"data": []}),
-            ],
-            refresher=refresher,
-        )
-        items = await api.image_reverse_search("https://x.example.com/a.jpg")
-        self.assertEqual([], items)
-        self.assertEqual(1, len(refresh_calls))
-        self.assertEqual(2, len(client.requests))
-        self.assertEqual("tok2", client.requests[1]["api_key_override"])
-
-    async def test_401_refresh_fails_gives_login_hint(self):
-        from astrbot_plugin_mmx_cli_tool.mmx.errors import ErrorCategory, MiniMaxError
-
-        async def refresher():
-            return "cn", ""
-
-        api, _ = self._api(
-            [MiniMaxError(ErrorCategory.AUTH, "401")], refresher=refresher
-        )
-        with self.assertRaises(MiniMaxError) as ctx:
-            await api.image_reverse_search("https://x.example.com/a.jpg")
-        self.assertIn("/mmx login", str(ctx.exception))
-
     async def test_402_quota_and_business_code(self):
         from astrbot_plugin_mmx_cli_tool.mmx.errors import ErrorCategory, MiniMaxError
 

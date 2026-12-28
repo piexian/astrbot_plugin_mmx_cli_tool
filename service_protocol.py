@@ -3,15 +3,12 @@
 from types import EllipsisType
 from typing import Literal, Protocol
 
-from astrbot.api.star import service_contract
-
 type JsonValue = str | int | float | bool | None | list[JsonValue] | JsonObject
 type JsonObject = dict[str, JsonValue]
 type _PronunciationEntry = str | dict[str, str]
 type _Pronunciation = str | list[_PronunciationEntry]
 
 
-@service_contract("minimax")
 class MiniMaxProtocol(Protocol):
     """MiniMax 多模态服务。所有方法只返回 JSON 数据，不发送聊天消息。"""
 

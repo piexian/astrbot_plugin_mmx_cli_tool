@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlencode
 
+from .auth_retry import run_with_auth_retry
 from .client import MiniMaxClient
 from .errors import ErrorCategory, MiniMaxError
 
@@ -34,9 +35,6 @@ _OPEN_ORIGINS = {
 }
 
 _TIMEOUT = 15.0
-
-#: 未登录 OAuth 时的指引（与 matrix.LOGIN_HINT 一致）
-LOGIN_HINT = "该功能需要 MiniMax 账号授权，请管理员发送 /mmx login 完成绑定"
 
 
 def _md5_hex(text: str) -> str:
@@ -212,7 +210,7 @@ class MiniMaxCodeAccount:
     async def _signed_request(
         self,
         method: str,
-        origin: str,
+        origins: dict[str, str],
         path: str,
         *,
         body: dict[str, Any] | None = None,
@@ -222,44 +220,16 @@ class MiniMaxCodeAccount:
     ) -> dict[str, Any]:
         """带签名请求；with_query 控制是否拼接公共 query（open backend 接口不带）。"""
         region, token = await self._creds_getter()
-        if not token:
-            raise MiniMaxError(ErrorCategory.AUTH, LOGIN_HINT)
-        try:
+
+        async def send(region: str, token: str) -> dict[str, Any]:
             return await self._signed_request_once(
-                method,
-                origin,
-                path,
-                region,
-                token,
-                body,
-                with_query,
-                extra_query,
-                extra_headers,
+                method, origins.get(region, origins["cn"]), path, region, token,
+                body, with_query, extra_query, extra_headers,
             )
-        except MiniMaxError as exc:
-            if exc.category is not ErrorCategory.AUTH or not self._token_refresher:
-                raise
-            region, token = await self._token_refresher()
-            if not token:
-                raise MiniMaxError(
-                    ErrorCategory.AUTH, "登录凭据已失效。" + LOGIN_HINT
-                ) from exc
-            # 刷新后若区域变化，matrix/open 域名同步重算，避免重试打旧区域
-            if origin in _MATRIX_ORIGINS.values():
-                origin = _MATRIX_ORIGINS.get(region, origin)
-            elif origin in _OPEN_ORIGINS.values():
-                origin = _OPEN_ORIGINS.get(region, origin)
-            return await self._signed_request_once(
-                method,
-                origin,
-                path,
-                region,
-                token,
-                body,
-                with_query,
-                extra_query,
-                extra_headers,
-            )
+
+        return await run_with_auth_retry(
+            region, token, send=send, refresh=self._token_refresher
+        )
 
     async def _signed_request_once(
         self,
@@ -312,9 +282,7 @@ class MiniMaxCodeAccount:
         return await self._identity()
 
     async def _identity(self) -> AccountIdentity:
-        region, _ = await self._creds_getter()
-        origin = _MATRIX_ORIGINS.get(region, _MATRIX_ORIGINS["cn"])
-        info = await self._signed_request("GET", origin, "/v1/api/user/info")
+        info = await self._signed_request("GET", _MATRIX_ORIGINS, "/v1/api/user/info")
         user_info = info.get("userInfo")
         identity = AccountIdentity()
         if isinstance(user_info, dict):
@@ -331,12 +299,9 @@ class MiniMaxCodeAccount:
         if identity.real_user_id != self._user_id:
             self._user_id = identity.real_user_id
 
-        # 区域可能在 user/info 的 401 刷新中切换，extra_info 前按最新区域重算域
-        region, _ = await self._creds_getter()
-        origin = _MATRIX_ORIGINS.get(region, _MATRIX_ORIGINS["cn"])
         try:
             extra = await self._signed_request(
-                "POST", origin, "/matrix/api/v1/user/get_user_extra_info", body={}
+                "POST", _MATRIX_ORIGINS, "/matrix/api/v1/user/get_user_extra_info", body={}
             )
         except MiniMaxError:
             return identity
@@ -374,29 +339,8 @@ class MiniMaxCodeAccount:
         X-Group-Id 可为空，走默认个人分组；usage_count 实为剩余次数；query 带 business=Agent&device_platform=desktop（对齐桌面端 3.1.14）。
         """
         region, token = await self._creds_getter()
-        if not token:
-            raise MiniMaxError(ErrorCategory.AUTH, LOGIN_HINT)
-        origin = _OPEN_ORIGINS.get(region, _OPEN_ORIGINS["cn"])
-        try:
-            return await self._send(
-                "GET",
-                f"{origin}/v1/api/openplatform/coding_plan/remains"
-                "?business=Agent&device_platform=desktop",
-                headers={
-                    "Accept": "application/json",
-                    "X-Group-Id": group_id.strip(),
-                },
-                body=None,
-                token=token,
-            )
-        except MiniMaxError as exc:
-            if exc.category is not ErrorCategory.AUTH or not self._token_refresher:
-                raise
-            region, token = await self._token_refresher()
-            if not token:
-                raise MiniMaxError(
-                    ErrorCategory.AUTH, "登录凭据已失效。" + LOGIN_HINT
-                ) from exc
+
+        async def send(region: str, token: str) -> dict[str, Any]:
             origin = _OPEN_ORIGINS.get(region, _OPEN_ORIGINS["cn"])
             return await self._send(
                 "GET",
@@ -410,12 +354,14 @@ class MiniMaxCodeAccount:
                 token=token,
             )
 
+        return await run_with_auth_retry(
+            region, token, send=send, refresh=self._token_refresher
+        )
+
     async def credit_pool(self) -> dict[str, Any]:
         """积分池（含 token_plan_credit_fallback_enabled，实测字段名）。"""
-        region, _ = await self._creds_getter()
-        origin = _OPEN_ORIGINS.get(region, _OPEN_ORIGINS["cn"])
         return await self._signed_request(
-            "GET", origin, "/backend/account/token_plan_credit", with_query=False
+            "GET", _OPEN_ORIGINS, "/backend/account/token_plan_credit", with_query=False
         )
 
     async def fetch_api_key(self) -> str:
@@ -430,15 +376,13 @@ class MiniMaxCodeAccount:
         self, *, page_size: int = 100, max_pages: int = 10
     ) -> dict[str, Any]:
         """积分明细（自动按 page_number/page_size 分页拉全全部批次）。"""
-        region, _ = await self._creds_getter()
-        origin = _MATRIX_ORIGINS.get(region, _MATRIX_ORIGINS["cn"])
         all_items: list[dict[str, Any]] = []
         last_payload: dict[str, Any] = {}
         total_count = 0
         for page in range(1, max_pages + 1):
             payload = await self._signed_request(
                 "GET",
-                origin,
+                _MATRIX_ORIGINS,
                 "/minimax-cloud/api/v1/credit/details",
                 extra_query=[
                     ("page_number", str(page)),
@@ -467,16 +411,12 @@ class MiniMaxCodeAccount:
 
     async def signin_status(self) -> dict[str, Any]:
         """签到状态（days 列表，含 is_today 与 status）。"""
-        region, _ = await self._creds_getter()
-        origin = _MATRIX_ORIGINS.get(region, _MATRIX_ORIGINS["cn"])
         return await self._signed_request(
-            "GET", origin, "/minimax-cloud/api/v1/signin/status"
+            "GET", _MATRIX_ORIGINS, "/minimax-cloud/api/v1/signin/status"
         )
 
     async def signin_claim(self) -> dict[str, Any]:
         """领取当日签到；上游按天幂等（重复领取返回当日同一 claim_id）。"""
-        region, _ = await self._creds_getter()
-        origin = _MATRIX_ORIGINS.get(region, _MATRIX_ORIGINS["cn"])
         return await self._signed_request(
-            "POST", origin, "/minimax-cloud/api/v1/signin/claim", body={}
+            "POST", _MATRIX_ORIGINS, "/minimax-cloud/api/v1/signin/claim", body={}
         )

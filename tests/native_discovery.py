@@ -5,16 +5,17 @@ import inspect
 import os
 import sys
 import tempfile
-import unittest
+from tests.offline import OfflineAsyncTestCase
 from contextlib import chdir
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 
-class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
+class DiscoveryTests(OfflineAsyncTestCase):
     @classmethod
     def setUpClass(cls):
+        super().setUpClass()
         cls.checkout = Path(__file__).resolve().parents[1]
         cls.root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         cls.enterClassContext(chdir(cls.root))
@@ -46,7 +47,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
         owner = self.manager._load_plugin_metadata(str(self.checkout))
         self.assertEqual(self.ids[0], owner.plugin_id)
-        self.assertEqual([self.ids[1]], owner.services)
+        self.assertEqual([], owner.services)
         owner.star_cls_type = Main
         with plugin_scope(owner.plugin_id):
             owner.star_cls = Main(self.context, {"api_key": keys, "auto_create_provider_source": False})
@@ -189,6 +190,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         with plugin_scope(provider_id), registry._lifecycle(owner):
             await owner.star_cls.initialize()
             self.assertFalse(registry.probe(*ids))
+        self.assertEqual([self.ids[1]], owner.services)
         await asyncio.wait_for(ready.wait(), 2)
         handle = await registry.require(*ids, timeout=0)
         self.assertIs(consumer.minimax, handle)
@@ -219,6 +221,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         replacement = self.new_provider(["offline-placeholder"])
         with plugin_scope(provider_id), registry._lifecycle(replacement):
             await replacement.star_cls.initialize()
+        self.assertEqual([self.ids[1]], replacement.services)
         await asyncio.wait_for(ready.wait(), 2)
         fresh = await consumer.minimax.wait_ready(0)
         self.assertTrue(fresh["ready"])
