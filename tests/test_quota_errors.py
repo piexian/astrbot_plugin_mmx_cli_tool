@@ -3,6 +3,8 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+
+from tests.offline import OfflineTestCase
 from pathlib import Path
 
 import httpx
@@ -33,7 +35,7 @@ def quota(**overrides):
     }
 
 
-class QuotaTests(unittest.TestCase):
+class QuotaTests(OfflineTestCase):
     def test_legacy_and_new_usage_semantics(self):
         for reported in (80, 20):
             with self.subTest(reported=reported):
@@ -160,7 +162,7 @@ class QuotaTests(unittest.TestCase):
                 )
 
 
-class ErrorTests(unittest.TestCase):
+class ErrorTests(OfflineTestCase):
     def test_input_output_filter_mapping(self):
         for code, msg, word in ((1026, "input new_sensitive", "输入"), (1027, "输出涉敏", "输出"), (2001, "output new_sensitive", "输出")):
             error = classify_error(200, api_body={"base_resp": {"status_code": code, "status_msg": msg}})

@@ -6,6 +6,8 @@ import asyncio
 import json
 import tempfile
 import unittest
+
+from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -15,7 +17,7 @@ from support import WebApiContext, plugin_modules
 from test_keypool import swap_transport
 
 
-class ServiceTests(unittest.IsolatedAsyncioTestCase):
+class ServiceTests(OfflineAsyncTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

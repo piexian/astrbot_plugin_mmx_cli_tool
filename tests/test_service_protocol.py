@@ -2,10 +2,12 @@
 
 import ast
 import unittest
+
+from tests.offline import OfflineTestCase
 from pathlib import Path
 
 
-class ServiceProtocolTests(unittest.TestCase):
+class ServiceProtocolTests(OfflineTestCase):
     def test_standalone_stub_matches_runtime_contract(self):
         root = Path(__file__).resolve().parents[1]
         runtime = ast.parse((root / "service_protocol.py").read_text(encoding="utf-8"))

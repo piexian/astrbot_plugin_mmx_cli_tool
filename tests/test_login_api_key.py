@@ -8,6 +8,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -70,7 +72,7 @@ def fake_session_waiter(timeout):
     return decorate
 
 
-class LoginKeyTestCase(unittest.IsolatedAsyncioTestCase):
+class LoginKeyTestCase(OfflineAsyncTestCase):
     """每个用例一个临时数据目录；fetch_api_key 默认返回 KEY_1。"""
 
     config: dict = {}

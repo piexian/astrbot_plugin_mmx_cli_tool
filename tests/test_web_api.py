@@ -9,6 +9,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -75,7 +77,7 @@ VIDEO_QUOTA_ITEM = {
 }
 
 
-class WebApiTests(unittest.IsolatedAsyncioTestCase):
+class WebApiTests(OfflineAsyncTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+
+from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -10,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 from support import Event, File, Record, Reply, WebApiContext, plugin_modules
 
 
-class PluginWiringTests(unittest.IsolatedAsyncioTestCase):
+class PluginWiringTests(OfflineAsyncTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

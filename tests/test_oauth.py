@@ -11,6 +11,8 @@ import time
 import sys
 import tempfile
 import unittest
+
+from tests.offline import OfflineTestCase
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -42,7 +44,7 @@ async def _no_sleep(seconds: float) -> None:
     return None
 
 
-class PKCETests(unittest.TestCase):
+class PKCETests(OfflineTestCase):
     def test_pkce_s256(self):
         verifier, challenge = generate_pkce()
         self.assertEqual(43, len(verifier))
@@ -56,7 +58,7 @@ class PKCETests(unittest.TestCase):
         self.assertNotEqual(generate_pkce(), generate_pkce())
 
 
-class DeviceAuthorizationTests(unittest.TestCase):
+class DeviceAuthorizationTests(OfflineTestCase):
     def test_standard_flow_request_and_parse(self):
         seen = {}
 
@@ -181,7 +183,7 @@ _TOKEN_BODY = {
 }
 
 
-class PollDeviceTokenTests(unittest.TestCase):
+class PollDeviceTokenTests(OfflineTestCase):
     def test_pending_then_success(self):
         calls = []
 
@@ -279,7 +281,7 @@ class PollDeviceTokenTests(unittest.TestCase):
         self.assertEqual("invalid_token_response", ctx.exception.code)
 
 
-class RefreshTests(unittest.TestCase):
+class RefreshTests(OfflineTestCase):
     def test_refresh_keeps_refresh_token_and_login_epoch(self):
         seen = {}
 
@@ -317,7 +319,7 @@ class RefreshTests(unittest.TestCase):
         self.assertNotEqual(first.login_epoch, second.login_epoch)
 
 
-class TokenStoreTests(unittest.TestCase):
+class TokenStoreTests(OfflineTestCase):
     def test_save_load_clear_and_permissions(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "auth.json"
@@ -366,7 +368,7 @@ class TokenStoreTests(unittest.TestCase):
         self.assertFalse(token.is_expired(margin=10))
 
 
-class ApiKeyStoreTests(unittest.TestCase):
+class ApiKeyStoreTests(OfflineTestCase):
     def test_save_load_roundtrip_and_clear(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "open_api_key.json"

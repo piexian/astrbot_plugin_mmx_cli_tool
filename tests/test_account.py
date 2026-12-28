@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import sys
 import unittest
+
+from tests.offline import OfflineAsyncTestCase, OfflineTestCase
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -54,7 +56,7 @@ def json_response(payload, status_code=200):
 OK = {"status_code": 0}
 
 
-class SignatureTests(unittest.TestCase):
+class SignatureTests(OfflineTestCase):
     def test_signed_headers_golden(self):
         import hashlib
 
@@ -83,7 +85,7 @@ class SignatureTests(unittest.TestCase):
         )
 
 
-class AccountRequestTests(unittest.IsolatedAsyncioTestCase):
+class AccountRequestTests(OfflineAsyncTestCase):
     async def test_signin_claim_request_shape(self):
         captured = []
 
@@ -234,7 +236,7 @@ class AccountRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(res["details"]), 3)
 
 
-class IdentityTests(unittest.IsolatedAsyncioTestCase):
+class IdentityTests(OfflineAsyncTestCase):
     def make_handler(self, user_info, workspaces=None):
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/v1/api/user/info":
@@ -346,7 +348,7 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[2].url.host, "agent.minimax.io")
 
 
-class FetchApiKeyTests(unittest.IsolatedAsyncioTestCase):
+class FetchApiKeyTests(OfflineAsyncTestCase):
     async def test_returns_stripped_key_from_credit_pool(self):
         captured = []
 
@@ -409,7 +411,7 @@ class FetchApiKeyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("invalid params", str(ctx.exception))
 
 
-class ClientCredentialsTests(unittest.IsolatedAsyncioTestCase):
+class ClientCredentialsTests(OfflineAsyncTestCase):
     async def test_set_credentials_switches_key_and_base_url(self):
         captured = []
 

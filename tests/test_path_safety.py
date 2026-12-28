@@ -4,6 +4,8 @@ import base64
 import sys
 import tempfile
 import unittest
+
+from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,7 +24,7 @@ from astrbot_plugin_mmx_cli_tool.mmx.utils import (  # noqa: E402
 )
 
 
-class PathSafetyTests(unittest.IsolatedAsyncioTestCase):
+class PathSafetyTests(OfflineAsyncTestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)

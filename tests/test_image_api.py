@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+
+from tests.offline import OfflineAsyncTestCase
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -56,7 +58,7 @@ def _matrix_payload(urls=None, failures=None) -> dict:
     }
 
 
-class ImageRouteTests(unittest.IsolatedAsyncioTestCase):
+class ImageRouteTests(OfflineAsyncTestCase):
     async def asyncTearDown(self):
         client = getattr(self, "_client", None)
         if client is not None:
@@ -171,7 +173,7 @@ class ImageRouteTests(unittest.IsolatedAsyncioTestCase):
             await api.generate("cat")
 
 
-class MatrixContractTests(unittest.IsolatedAsyncioTestCase):
+class MatrixContractTests(OfflineAsyncTestCase):
     """Matrix image_synthesize 真实 HTTP 请求体与超时断言。"""
 
     async def asyncTearDown(self):
@@ -225,7 +227,7 @@ class MatrixContractTests(unittest.IsolatedAsyncioTestCase):
 
 
 
-class OpenH3RouteTests(unittest.IsolatedAsyncioTestCase):
+class OpenH3RouteTests(OfflineAsyncTestCase):
     """开放平台 H3 路由（/v1/images/generations）测试。"""
 
     async def asyncTearDown(self):

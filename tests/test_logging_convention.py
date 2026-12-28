@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+
+from tests.offline import OfflineTestCase
 from pathlib import Path
 
 from support import validate_runtime_loggers
 
 
-class LoggerConventionTests(unittest.TestCase):
+class LoggerConventionTests(OfflineTestCase):
     def test_project_runtime_modules_pass_guard(self):
         validate_runtime_loggers(Path(__file__).resolve().parents[1])
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 import time
 import unittest
+
+from tests.offline import OfflineAsyncTestCase, OfflineTestCase
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -57,7 +59,7 @@ async def swap_transport(client: MiniMaxClient, response: httpx.Response) -> Non
     )
 
 
-class ResolveQuotaModelTests(unittest.TestCase):
+class ResolveQuotaModelTests(OfflineTestCase):
     def test_maps_request_models_to_quota_names(self):
         cases = [
             ("MiniMax-H3", ["video"], "video"),
@@ -116,7 +118,7 @@ class ResolveQuotaModelTests(unittest.TestCase):
         )
 
 
-class SelectionTests(unittest.IsolatedAsyncioTestCase):
+class SelectionTests(OfflineAsyncTestCase):
     async def test_selects_key_with_most_model_quota(self):
         pool = KeyPool(["key-a", "key-b"])
         fetcher = quota_fetcher(
@@ -242,7 +244,7 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(calls))
 
 
-class MarkingTests(unittest.IsolatedAsyncioTestCase):
+class MarkingTests(OfflineAsyncTestCase):
     async def test_mark_model_exhausted_only_zeroes_target_model(self):
         pool = KeyPool(["key-a"])
         await pool.refresh_if_stale(
@@ -279,7 +281,7 @@ class MarkingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, summary["failed_requests"])
 
 
-class PoolSyncTests(unittest.IsolatedAsyncioTestCase):
+class PoolSyncTests(OfflineAsyncTestCase):
     def test_unique_keys_trims_and_dedupes(self):
         self.assertEqual(["a", "b"], unique_keys([" a ", "a", "", "b", " a"]))
 
@@ -300,7 +302,7 @@ class PoolSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(0, pool.key_count)
 
 
-class ClientWiringTests(unittest.IsolatedAsyncioTestCase):
+class ClientWiringTests(OfflineAsyncTestCase):
     async def asyncSetUp(self):
         self.pool = KeyPool(["key-a", "key-b"])
         self.seen: list[tuple[int, str, ErrorCategory]] = []

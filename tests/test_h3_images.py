@@ -8,6 +8,8 @@ import importlib
 import json
 import tempfile
 import unittest
+
+from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -34,7 +36,7 @@ SAMPLES = {
 PNG = "data:image/png;base64," + SAMPLES[".png"]
 
 
-class H3ImageTests(unittest.IsolatedAsyncioTestCase):
+class H3ImageTests(OfflineAsyncTestCase):
     async def asyncSetUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         main, _ = self.enterContext(plugin_modules(self.root))

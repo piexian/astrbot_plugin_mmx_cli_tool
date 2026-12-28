@@ -8,6 +8,8 @@ import httpx
 import sys
 import tempfile
 import unittest
+
+from tests.offline import OfflineAsyncTestCase
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -111,7 +113,7 @@ def _reverse_items(n: int) -> list[dict]:
     ]
 
 
-class Phase1ToolTests(unittest.IsolatedAsyncioTestCase):
+class Phase1ToolTests(OfflineAsyncTestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
@@ -356,7 +358,7 @@ class Phase1ToolTests(unittest.IsolatedAsyncioTestCase):
             parse_image_search_command("x --n 9")
 
 
-class MatrixAPITests(unittest.IsolatedAsyncioTestCase):
+class MatrixAPITests(OfflineAsyncTestCase):
     """Matrix 网关协议层：Bearer 注入、错误展开、401 刷新重试。"""
 
     def _api(self, outcomes, creds=("cn", "tok1"), refresher=None):

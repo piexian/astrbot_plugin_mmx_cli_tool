@@ -7,6 +7,8 @@ import base64
 import sys
 import tempfile
 import unittest
+
+from tests.offline import OfflineTestCase
 from pathlib import Path
 
 import httpx
@@ -47,7 +49,7 @@ def _make_media(api, handler=None) -> MatrixMediaClient:
     return MatrixMediaClient(api, http=httpx.AsyncClient(transport=transport))
 
 
-class HelpersTests(unittest.TestCase):
+class HelpersTests(OfflineTestCase):
     def test_guess_mime_type(self):
         self.assertEqual("image/png", guess_mime_type("a.PNG"))
         self.assertEqual("audio/mpeg", guess_mime_type("b.mp3"))
@@ -59,7 +61,7 @@ class HelpersTests(unittest.TestCase):
         self.assertEqual("file", sanitize_filename(""))
 
 
-class UploadTests(unittest.TestCase):
+class UploadTests(OfflineTestCase):
     def test_small_file_inline_base64(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "pic.png"
@@ -145,7 +147,7 @@ class UploadTests(unittest.TestCase):
             self.assertEqual("file_too_large", ctx.exception.kind)
 
 
-class DownloadTests(unittest.TestCase):
+class DownloadTests(OfflineTestCase):
     def test_streaming_download(self):
         payload = b"audio-bytes" * 10000
 

@@ -4,6 +4,8 @@ import asyncio
 import json
 import tempfile
 import unittest
+
+from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,7 +14,7 @@ import httpx
 from support import WebApiContext, plugin_modules
 
 
-class MatrixServiceTests(unittest.IsolatedAsyncioTestCase):
+class MatrixServiceTests(OfflineAsyncTestCase):
     async def asyncSetUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.main, _ = self.enterContext(plugin_modules(self.root))

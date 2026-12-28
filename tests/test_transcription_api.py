@@ -4,6 +4,8 @@ import asyncio
 import json
 import sys
 import unittest
+
+from tests.offline import OfflineAsyncTestCase
 from email.parser import BytesParser
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -46,7 +48,7 @@ class Chunks(httpx.AsyncByteStream):
         self.closed = True
 
 
-class TranscriptionAPITests(unittest.IsolatedAsyncioTestCase):
+class TranscriptionAPITests(OfflineAsyncTestCase):
     async def asyncSetUp(self):
         self.requests = []
         self.response = httpx.Response(200, json={"text": "你好", "duration": 1.2, "trace_id": "test"})

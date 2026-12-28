@@ -4,6 +4,8 @@ import asyncio
 import json
 import tempfile
 import unittest
+
+from tests.offline import OfflineAsyncTestCase
 from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -13,7 +15,7 @@ import httpx
 from support import Event, MediaCommandEvent, WebApiContext, plugin_modules
 
 
-class BackgroundMediaTests(unittest.IsolatedAsyncioTestCase):
+class BackgroundMediaTests(OfflineAsyncTestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.main, _ = self.enterContext(plugin_modules(root))

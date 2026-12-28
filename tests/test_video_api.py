@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+
+from tests.offline import OfflineAsyncTestCase
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,7 +26,7 @@ V2_QUERY = f"/v2/query/video_generation/{TASK}"
 V1_QUERY = f"/v1/query/video_generation?task_id={TASK}"
 
 
-class VideoTests(unittest.IsolatedAsyncioTestCase):
+class VideoTests(OfflineAsyncTestCase):
     async def asyncSetUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.main, _ = self.enterContext(plugin_modules(root))

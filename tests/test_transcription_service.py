@@ -5,6 +5,8 @@ import asyncio
 import sys
 import tempfile
 import unittest
+
+from tests.offline import OfflineAsyncTestCase, OfflineTestCase
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -22,7 +24,7 @@ from support import File, Record, Reply
 from test_transcription_api import Chunks  # noqa: E402
 
 
-class TranscriptionServiceTests(unittest.IsolatedAsyncioTestCase):
+class TranscriptionServiceTests(OfflineAsyncTestCase):
     async def asyncSetUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -182,7 +184,7 @@ class TranscriptionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.api.transcribe.assert_not_awaited()
 
 
-class TranscriptionParserTests(unittest.TestCase):
+class TranscriptionParserTests(OfflineTestCase):
     def test_options_and_positional_paths(self):
         args = parse_transcription_command('--file "meeting notes.mp3" --language zh --response-format verbose_json --timestamp-level word')
         self.assertEqual("meeting notes.mp3", args.file)
@@ -198,7 +200,7 @@ class TranscriptionParserTests(unittest.TestCase):
                 parse_transcription_command(text)
 
 
-class AudioAttachmentTests(unittest.IsolatedAsyncioTestCase):
+class AudioAttachmentTests(OfflineAsyncTestCase):
     async def asyncSetUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -7,6 +7,8 @@ import re
 import sys
 import tempfile
 import unittest
+
+from tests.offline import OfflineAsyncTestCase, OfflineTestCase
 from functools import partial
 from importlib.util import module_from_spec
 from pathlib import Path
@@ -40,7 +42,7 @@ def public_catalog(models, *, ttl=300, order=None):
     ]}
 
 
-class StableSessionIdTests(unittest.TestCase):
+class StableSessionIdTests(OfflineTestCase):
     def test_matches_independent_construction(self):
         with provider_stubs() as (llm_provider, _):
             seed = "astrbot-mmx\0login-1\0conv-1"
@@ -62,7 +64,7 @@ class StableSessionIdTests(unittest.TestCase):
             self.assertRegex(actual, r"^mvs_[0-9a-f]{32}$")
 
 
-class ProviderBehaviorTests(unittest.IsolatedAsyncioTestCase):
+class ProviderBehaviorTests(OfflineAsyncTestCase):
     async def asyncSetUp(self):
         stubs = provider_stubs()
         self.llm_provider, self.base_cls = self.enterContext(stubs)
@@ -506,7 +508,7 @@ class ProviderBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["calls"], 2)
 
 
-class PayloadPreparationTests(unittest.IsolatedAsyncioTestCase):
+class PayloadPreparationTests(OfflineAsyncTestCase):
     """覆盖基类应用 thinking 与 SDK 合并 extra_body 后的参数。"""
 
     async def asyncSetUp(self):
@@ -1043,7 +1045,7 @@ class PayloadPreparationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final2["output_config"], {"effort": "low"})
 
 
-class AdapterRegistrationTests(unittest.TestCase):
+class AdapterRegistrationTests(OfflineTestCase):
     def test_register_idempotent_and_unregister(self):
         with provider_stubs() as (llm_provider, _):
             import astrbot.core.provider.register as reg
@@ -1167,7 +1169,7 @@ def make_fake_context(provider_insts=None, *, provider_module=None):
 
 
 
-class PluginRegistrationTests(unittest.IsolatedAsyncioTestCase):
+class PluginRegistrationTests(OfflineAsyncTestCase):
     async def test_adapter_registration_failure_prevents_service_publication(self):
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -1429,7 +1431,7 @@ class PluginRegistrationTests(unittest.IsolatedAsyncioTestCase):
                     plugin._account.signin_claim.assert_awaited_once()
 
 
-class ProviderSourceTests(unittest.IsolatedAsyncioTestCase):
+class ProviderSourceTests(OfflineAsyncTestCase):
     async def test_fresh_write_and_idempotent(self):
         with provider_stubs():
             with tempfile.TemporaryDirectory() as tmp:
@@ -1740,7 +1742,7 @@ def legacy_module_provider(entry):
     return inst
 
 
-class ProviderReloadRecoveryTests(unittest.IsolatedAsyncioTestCase):
+class ProviderReloadRecoveryTests(OfflineAsyncTestCase):
     """插件重载后 MiniMax Code 原生实例的终止与恢复。"""
 
     def _source(self, source_id="mmx_minimax_code", **extra):
