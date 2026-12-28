@@ -525,7 +525,7 @@ python -B -m unittest discover -s tests/integration -p 'test_*.py'
 
 纯单测只需 httpx 0.28.1，覆盖参数解析、额度、路径、OAuth、HTTP 和模型策略。集成测试在临时目录验证插件装配、服务重载、SDK 出站、Web API 和后台任务。新工具在 `test_plugin_wiring.py` 统一检查名称和 schema。
 
-所有用例继承 `OfflineTestCase`、`OfflineAsyncTestCase` 或 `HostCase`。只允许连接回环地址，外部请求用 `httpx.MockTransport` 模拟。后台任务即使捕获了外网异常，测试类清理时也会报错。
+所有用例继承 `OfflineTestCase`、`OfflineAsyncTestCase` 或 `HostCase`。只允许连接回环地址，外部请求用 `httpx.MockTransport` 模拟。护栏会隔离 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY 及其小写变量，并检查显式代理的原始目标；后台任务即使捕获了外网异常，测试类清理时也会报错。
 
 测试通过后，`static-analysis` 按 `tests/requirements-static.txt` 安装固定版本的检查工具和真实宿主依赖，依次运行 `pyright` 和 `ruff check --config ruff.toml`。根目录的 `pyproject.toml` 只配置 Pyright，`ruff.toml` 是 Ruff 的唯一配置文件。TID251 可以识别禁止的日志入口及其别名，不检查自定义变量赋值。`mmx/runtime_logs.py` 只豁免接收日志记录所需的导入。
 

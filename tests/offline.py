@@ -57,7 +57,21 @@ def forbid_external_network():
         return await send_async(transport, request)
 
     with ExitStack() as stack:
-        stack.enter_context(patch.dict(os.environ, NO_PROXY="*", no_proxy="*"))
+        stack.enter_context(
+            patch.dict(
+                os.environ,
+                {
+                    "HTTP_PROXY": "http://127.0.0.1:9",
+                    "HTTPS_PROXY": "http://127.0.0.1:9",
+                    "ALL_PROXY": "http://127.0.0.1:9",
+                    "http_proxy": "http://127.0.0.1:9",
+                    "https_proxy": "http://127.0.0.1:9",
+                    "all_proxy": "http://127.0.0.1:9",
+                    "NO_PROXY": "*",
+                    "no_proxy": "*",
+                },
+            )
+        )
         stack.enter_context(patch.object(socket, "getaddrinfo", getaddrinfo))
         stack.enter_context(patch.object(socket, "create_connection", create_connection))
         for name in ("connect", "connect_ex"):
