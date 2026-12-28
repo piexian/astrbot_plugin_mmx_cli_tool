@@ -6,6 +6,7 @@ import base64
 import mimetypes
 import os
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -166,7 +167,7 @@ async def _call_action(
 ) -> Any:
     bot = getattr(event, "bot", None)
     api = getattr(bot, "api", None)
-    call_action = getattr(api, "call_action", None)
+    call_action: Callable[..., Awaitable[Any]] | None = getattr(api, "call_action", None)
     if not callable(call_action):
         return None
 
@@ -291,7 +292,7 @@ async def resolve_image_input_from_component(
         if resolved:
             return resolved
 
-    convert_to_base64 = getattr(comp, "convert_to_base64", None)
+    convert_to_base64: Callable[..., Awaitable[Any]] | None = getattr(comp, "convert_to_base64", None)
     if callable(convert_to_base64):
         try:
             raw_b64 = await convert_to_base64()

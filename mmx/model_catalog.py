@@ -12,8 +12,8 @@ import httpx
 from astrbot.api import logger
 
 from .endpoints import MATRIX_BASES
+from .llm_payload import NAMED_EFFORTS
 
-NAMED_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _DEFAULT_TTL = 300
 
 
@@ -79,7 +79,7 @@ def _parse_effort_policy(entry: Any) -> EffortPolicy | None:
     efforts = tuple(v.strip() for v in options)
     raw_default = entry.get("default_effort")
     default = raw_default.strip() if isinstance(raw_default, str) else None
-    if default not in efforts:
+    if default is None or default not in efforts:
         default = efforts[len(efforts) // 2]
     return EffortPolicy(efforts, default)
 
@@ -95,7 +95,9 @@ def _parse_catalog(payload: Any, region: str) -> ModelCatalog | None:
         ),
         None,
     )
-    models = config.get("models") if isinstance(config, dict) else None
+    if not isinstance(config, dict):
+        return None
+    models = config.get("models")
     if not isinstance(models, dict) or not models:
         return None
 

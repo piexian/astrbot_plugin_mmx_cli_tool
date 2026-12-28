@@ -154,7 +154,7 @@ class MiniMaxClient:
             content=body if isinstance(body, bytes) else None,
             data=data,
             files=files,
-            **({"timeout": httpx.Timeout(timeout)} if timeout is not None else {}),
+            timeout=httpx.Timeout(timeout) if timeout is not None else httpx.USE_CLIENT_DEFAULT,
         )
         observer = self._http_observer
         started = time.perf_counter()

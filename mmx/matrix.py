@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
+from .auth_retry import EXPIRED_HINT, LOGIN_HINT, run_with_auth_retry
 from .client import MiniMaxClient
 from .endpoints import matrix_mcp_endpoint
 from .errors import ErrorCategory, MiniMaxError
@@ -28,9 +29,6 @@ _TOOL_TIMEOUTS: dict[str, float] = {
 _DEFAULT_TIMEOUT = 120.0
 # get_upload_url 大文件直传场景放宽（对齐上游 1_500_000 ms）
 _UPLOAD_URL_TIMEOUT = 1500.0
-
-#: 未登录 OAuth 且无可回退凭据时的指引
-LOGIN_HINT = "该功能需要 MiniMax 账号授权，请管理员发送 /mmx login 完成绑定"
 
 
 CredentialGetter = Callable[[], Awaitable[tuple[str, str]]]
@@ -80,26 +78,15 @@ class MatrixAPI:
         """
         get_credentials, refresh_token = self._credentials.get()
         region, token = await get_credentials()
-        if not token:
-            raise MiniMaxError(ErrorCategory.AUTH, LOGIN_HINT)
-        url = matrix_mcp_endpoint(region, tool)
-        try:
-            data = await self._request(url, tool, body, token, timeout)
-        except MiniMaxError as exc:
-            if exc.category is not ErrorCategory.AUTH or not refresh_token:
-                raise
-            region, token = await refresh_token()
-            if not token:
-                raise MiniMaxError(ErrorCategory.AUTH, LOGIN_HINT) from exc
+
+        async def send(region: str, token: str) -> dict[str, Any]:
             url = matrix_mcp_endpoint(region, tool)
-            try:
-                data = await self._request(url, tool, body, token, timeout)
-            except MiniMaxError as retry_exc:
-                if retry_exc.category is ErrorCategory.AUTH:
-                    raise MiniMaxError(
-                        ErrorCategory.AUTH, f"登录凭据已失效。{LOGIN_HINT}"
-                    ) from retry_exc
-                raise
+            return await self._request(url, tool, body, token, timeout)
+
+        data = await run_with_auth_retry(
+            region, token, send=send, refresh=refresh_token,
+            empty_hint=LOGIN_HINT, retry_hint=EXPIRED_HINT,
+        )
         # 兼容 {code, message, ...payload} 包装
         code = data.pop("code", None)
         message = data.pop("message", None)

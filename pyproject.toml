@@ -1,0 +1,5 @@
+[tool.pyright]
+include = ["main.py", "service_protocol.py", "mmx", "tools"]
+extraPaths = [".."]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"

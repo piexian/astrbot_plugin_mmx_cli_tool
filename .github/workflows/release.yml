@@ -101,7 +101,7 @@ jobs:
               package.write(source, root)
               for name in (
                   "CHANGELOG.md", "LICENSE", "README.md", "_conf_schema.json", "logo.png",
-                  "main.py", "metadata.yaml", "service_protocol.py", "contract/minimax/__init__.pyi",
+                  "main.py", "metadata.yaml", "service_protocol.py",
               ):
                   package.write(source / name, f"{root}/{name}")
               for name in (".astrbot-plugin", "mmx", "tools", "views"):
@@ -113,8 +113,7 @@ jobs:
                           package.write(path, f"{root}/{relative.as_posix()}")
 
           with ZipFile(archive) as package:
-              for name in ("service_protocol.py", "contract/minimax/__init__.pyi"):
-                  package.getinfo(f"{root}/{name}")
+              package.getinfo(f"{root}/service_protocol.py")
           PY
 
       - name: 创建并推送版本标签

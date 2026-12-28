@@ -16,11 +16,13 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from functools import partial
 from pathlib import Path
+from typing import cast
 
 import httpx
 
 from astrbot.api import AstrBotConfig, FunctionTool, logger, star
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.star import service_contract
 from astrbot.core.message import components as Comp
 from astrbot.core.message.components import Record, Video
 from astrbot.core.resource_settings import tool_ref
@@ -114,6 +116,8 @@ from .tools.image_reverse_tools import format_reverse_results
 from .tools.image_search_tools import search_and_download
 from .tools.video_tools import wait_and_download_video
 
+service_contract("minimax")(MiniMaxProtocol)
+
 
 #: 刷新令牌被服务端明确拒绝的错误码（仅这些才清除本地登录态）
 _REFRESH_FATAL_CODES = {
@@ -162,7 +166,7 @@ def _extract_vision_text(result: dict) -> str:
 
 def _file_size_text(value: object) -> str:
     try:
-        size = int(value)
+        size = int(cast(str | int | float, value))
     except (TypeError, ValueError):
         return "未知大小"
     if size >= 1024 * 1024:
@@ -227,7 +231,7 @@ def mmx_group() -> None:
 
 
 class _WebChatMusicRecord(Record):
-    file: str
+    file: str = cast(str, ...)  # Pydantic 用省略号声明必填字段。
 
     async def convert_to_file_path(self) -> str:
         """让 WebChat 历史直接保存已下载的 MP3 或 WAV，无需转码。"""
@@ -907,6 +911,7 @@ class Main(star.Star):
             if manager.inst_map.get(pid) is not inst:
                 continue
             # 宿主按 ID 在 await 后删除映射；这里先摘下旧对象，再等待它关闭。
+            inst = cast(MiniMaxCodeProvider, inst)
             self._detach_provider_instance(inst)
             try:
                 await inst.terminate()

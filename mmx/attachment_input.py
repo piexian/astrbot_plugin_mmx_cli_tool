@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -95,7 +96,7 @@ async def _resolve_component_file(comp: Any, *, prefer_url: bool = False) -> str
                 value = _strip_file_scheme(value.strip())
                 if value.startswith(("http://", "https://")) or os.path.isfile(value):
                     return value
-    get_file = getattr(comp, "get_file", None)
+    get_file: Callable[..., Awaitable[Any]] | None = getattr(comp, "get_file", None)
     if callable(get_file):
         try:
             resolved = await get_file(allow_return_url=True)
@@ -107,7 +108,7 @@ async def _resolve_component_file(comp: Any, *, prefer_url: bool = False) -> str
     if prefer_url:
         return None
 
-    convert_to_file_path = getattr(comp, "convert_to_file_path", None)
+    convert_to_file_path: Callable[..., Awaitable[Any]] | None = getattr(comp, "convert_to_file_path", None)
     if callable(convert_to_file_path):
         try:
             resolved = await convert_to_file_path()
@@ -162,7 +163,9 @@ async def _resolve_onebot_audio_segments(
         if not isinstance(seg, dict):
             continue
         seg_type = str(seg.get("type") or "").lower()
-        data = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+        data = seg.get("data")
+        if not isinstance(data, dict):
+            data = {}
         if seg_type in {"record", "voice", "audio"}:
             resolved = await _resolve_onebot_media_data(event, data)
             if resolved:
@@ -236,7 +239,7 @@ async def _call_action(
 ) -> Any:
     bot = getattr(event, "bot", None)
     api = getattr(bot, "api", None)
-    call_action = getattr(api, "call_action", None)
+    call_action: Callable[..., Awaitable[Any]] | None = getattr(api, "call_action", None)
     if not callable(call_action):
         return None
 

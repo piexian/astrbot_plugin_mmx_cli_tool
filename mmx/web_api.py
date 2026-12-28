@@ -587,10 +587,13 @@ class MCodeWebAPI:
 
     @staticmethod
     def _sum_int(windows: list[dict[str, Any]], key: str) -> int | None:
-        values = [window.get(key) for window in windows]
-        if not values or any(not isinstance(value, int) for value in values):
-            return None
-        return sum(values)
+        total = 0
+        for window in windows:
+            value = window.get(key)
+            if not isinstance(value, int):
+                return None
+            total += value
+        return total if windows else None
 
     @classmethod
     def _bucket(
@@ -921,13 +924,12 @@ class MCodeWebAPI:
                 }
             )
         days = [d for d in _ok(signin).get("days") or [] if isinstance(d, dict)]
-        days.sort(
-            key=lambda item: (
-                item.get("day_no")
-                if isinstance(item.get("day_no"), (int, float))
-                else 9999
-            )
-        )
+
+        def day_number(item: dict) -> int | float:
+            number = item.get("day_no")
+            return number if isinstance(number, (int, float)) else 9999
+
+        days.sort(key=day_number)
         today = next((d for d in days if d.get("is_today")), None)
         fallback = _ok(pool).get("token_plan_credit_fallback_enabled")
         models = [

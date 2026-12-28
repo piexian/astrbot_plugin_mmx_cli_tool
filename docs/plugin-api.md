@@ -40,7 +40,9 @@ class MediaConsumer:
 
 ## 业务方法
 
-完整类型和默认值见[独立契约](../contract/minimax/__init__.pyi)。所有方法都是异步方法，只返回 JSON 数据，不发送聊天消息或唤醒 Agent。
+完整类型和默认值见[服务契约](../service_protocol.py)，该文件可独立导入，无需安装 AstrBot。所有方法都是异步方法，只返回 JSON 数据，不发送聊天消息或唤醒 Agent。AstrBot 4.30.4 在插件成功初始化后才会列出 `minimax` 服务。
+
+请按契约传参并使用类型检查。服务装饰器不在运行时绑定参数，也不保证拦截未知关键字或缺参。服务仍会在提交前检查参数值、路径和所需权限。
 
 ```python
 generate_image(prompt, *, subject_ref=None, reference_images=..., **options) -> dict

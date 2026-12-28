@@ -1,8 +1,7 @@
 """MiniMax 原生服务契约。"""
 
+from types import EllipsisType
 from typing import Literal, Protocol
-
-from astrbot.api.star import service_contract
 
 type JsonValue = str | int | float | bool | None | list[JsonValue] | JsonObject
 type JsonObject = dict[str, JsonValue]
@@ -10,7 +9,6 @@ type _PronunciationEntry = str | dict[str, str]
 type _Pronunciation = str | list[_PronunciationEntry]
 
 
-@service_contract("minimax")
 class MiniMaxProtocol(Protocol):
     """MiniMax 多模态服务。所有方法只返回 JSON 数据，不发送聊天消息。"""
 
@@ -43,7 +41,7 @@ class MiniMaxProtocol(Protocol):
         aigc_watermark: bool = False,
         subject_reference: list[dict[str, str | list[str]]] | None = None,
         subject_ref: str | None = None,
-        reference_images: list[str] = ...,
+        reference_images: list[str] | EllipsisType = ...,
         seed: int | None = None,
     ) -> JsonObject:
         """生成或编辑图片，返回图片 URL 或 Base64 数据。三个参考图参数互斥且均可省略。
