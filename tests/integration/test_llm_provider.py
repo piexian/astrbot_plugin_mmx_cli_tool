@@ -61,7 +61,7 @@ class ProviderBehaviorTests(ProviderCase, ChatCase):
     async def test_provider_construction_headers_and_meta(self):
         # 构造与区域：固定 api_base、auth_token 走 Bearer、默认模型
         self.assertEqual(
-            self.provider.base_url, "https://agent.minimax.cn/mavis/api/v1/llm"
+            self.provider.base_url, "https://code.minimax.cn/mavis/api/v1/llm"
         )
         self.assertEqual(self.provider.client.auth_token, "tok-1")
         self.assertEqual(str(self.provider.client.base_url).rstrip("/"), self.provider.base_url)
@@ -71,7 +71,7 @@ class ProviderBehaviorTests(ProviderCase, ChatCase):
             region="global", token_getter=lambda: "t"
         )
         self.assertEqual(
-            global_provider.base_url, "https://agent.minimax.io/mavis/api/v1/llm"
+            global_provider.base_url, "https://code.minimax.io/mavis/api/v1/llm"
         )
 
         # 每请求注入 Mavis 头与当前 Bearer
@@ -115,7 +115,7 @@ class ProviderBehaviorTests(ProviderCase, ChatCase):
             headers["x-astrbot-request-id"] = "drop"
         return httpx.Request(
             "POST",
-            "https://agent.minimax.cn/mavis/api/v1/llm/v1/messages",
+            "https://code.minimax.cn/mavis/api/v1/llm/v1/messages",
             headers=headers,
             json={"messages": [{"role": "user", "content": "hi"}], "stream": stream},
         )
@@ -129,10 +129,10 @@ class ProviderBehaviorTests(ProviderCase, ChatCase):
             region_getter=lambda: region["value"],
         )
         for value, host in (
-            ("cn", "agent.minimax.cn"),
-            ("global", "agent.minimax.io"),
-            ("", "agent.minimax.cn"),  # 未登录：兜底 cn
-            ("bogus", "agent.minimax.cn"),  # 非法区域：兜底 cn
+            ("cn", "code.minimax.cn"),
+            ("global", "code.minimax.io"),
+            ("", "code.minimax.cn"),  # 未登录：兜底 cn
+            ("bogus", "code.minimax.cn"),  # 非法区域：兜底 cn
         ):
             region["value"] = value
             request = self._outgoing_request()
@@ -152,7 +152,7 @@ class ProviderBehaviorTests(ProviderCase, ChatCase):
         self.assertEqual(provider._region, "cn")
         request = self._outgoing_request()
         await provider._rewrite_outgoing_headers(request)
-        self.assertEqual(request.url.host, "agent.minimax.cn")
+        self.assertEqual(request.url.host, "code.minimax.cn")
 
     async def test_region_rewrite_reaches_transport(self):
         """改写后的目标主机必须真正到达传输层。"""
@@ -173,8 +173,8 @@ class ProviderBehaviorTests(ProviderCase, ChatCase):
                 region_getter=lambda: "global",
             )
         await http_client.send(self._outgoing_request())
-        self.assertEqual(captured[0].url.host, "agent.minimax.io")
-        self.assertEqual(captured[0].headers["Host"], "agent.minimax.io")
+        self.assertEqual(captured[0].url.host, "code.minimax.io")
+        self.assertEqual(captured[0].headers["Host"], "code.minimax.io")
         self.assertEqual(captured[0].url.path, "/mavis/api/v1/llm/v1/messages")
 
     async def test_get_models_uses_login_region(self):
@@ -196,7 +196,7 @@ class ProviderBehaviorTests(ProviderCase, ChatCase):
             self.assertEqual(await provider.get_models(), ["model-cn"])
             region["value"] = "global"
             self.assertEqual(await provider.get_models(), ["model-en"])
-        self.assertEqual(calls, [("agent.minimax.io", "en"), ("agent.minimax.cn", "cn")])
+        self.assertEqual(calls, [("code.minimax.io", "en"), ("code.minimax.cn", "cn")])
 
     async def test_outgoing_headers_are_whitelisted_per_conversation(self):
         captured = []
@@ -355,10 +355,11 @@ class ProviderBehaviorTests(ProviderCase, ChatCase):
         self.assertEqual(self.requests[0].headers["X-Mavis-Session-Id"],
                          llm_provider.stable_session_id("login-1", "conv-kwargs"))
 
-    async def test_get_models_uses_public_catalog_order(self):
-        order = ["MiniMax-M4", "DeepSeek-Flash", "MiniMax-M3.1-Flash", "MiniMax-M3", "catalog-only"]
+    async def test_get_models_uses_account_catalog_order(self):
+        order = ["MiniMax-M4", "MiniMax-Internal-Model", "DeepSeek-Flash"]
 
         def handler(request):
+            self.assertEqual(request.headers["Authorization"], "Bearer tok-1")
             self.assertEqual(request.url.path, "/mavis/api/v1/models")
             self.assertEqual(dict(request.url.params), {"region": "cn", "buildEnv": "prod"})
             models = {
@@ -372,6 +373,50 @@ class ProviderBehaviorTests(ProviderCase, ChatCase):
 
         with catalog_transport(llm_provider, handler):
             self.assertEqual(await self.provider.get_models(), order)
+
+    async def test_catalog_retries_without_credentials_only_on_auth_rejection(self):
+        calls = []
+        token = "expired"
+        provider = self.provider_for(token_getter=lambda: token)
+
+        def handler(request):
+            auth = request.headers.get("Authorization")
+            calls.append(auth)
+            if auth == "Bearer expired":
+                return httpx.Response(401)
+            if auth == "Bearer denied":
+                return httpx.Response(403)
+            name = "account-model" if auth else "public-model"
+            return httpx.Response(200, json=public_catalog({name: {}}))
+
+        with catalog_transport(llm_provider, handler):
+            self.assertEqual(await provider.get_models(), ["public-model"])
+            token = "denied"
+            self.assertEqual(await provider.get_models(), ["public-model"])
+            token = "renewed"
+            self.assertEqual(await provider.get_models(), ["account-model"])
+            self.assertEqual(await provider.get_models(), ["account-model"])
+            token = ""
+            self.assertEqual(await provider.get_models(), ["public-model"])
+        self.assertEqual(calls, [
+            "Bearer expired", None, "Bearer denied", None, "Bearer renewed", None,
+        ])
+
+    async def test_catalog_rejects_result_if_account_changed_during_request(self):
+        login = ("token-a", "login-a")
+        provider = self.provider_for(credentials_getter=lambda: login)
+
+        def handler(request):
+            nonlocal login
+            if request.headers["Authorization"] == "Bearer token-a":
+                login = ("token-b", "login-b")
+                return httpx.Response(200, json=public_catalog({"model-a": {}}))
+            return httpx.Response(200, json=public_catalog({"model-b": {}}))
+
+        with catalog_transport(llm_provider, handler):
+            with self.assertRaisesRegex(llm_provider.MiniMaxError, "账号已切换"):
+                await provider.get_models()
+            self.assertEqual(await provider.get_models(), ["model-b"])
 
     async def test_get_models_keeps_empty_catalog_when_all_models_disabled(self):
         def handler(request):
@@ -800,10 +845,10 @@ class AdapterRegistrationTests(ProviderCase):
         )
         provider = self.provider_for({"id": "my_mmcode", "model": "MiniMax-M3.1-Flash", "region": "cn", "timeout": 60})
         self.assertEqual(provider.meta().id, "my_mmcode")
-        request = httpx.Request("POST", "https://agent.minimax.cn/mavis/api/v1/llm/v1/messages", json={"messages": []})
+        request = httpx.Request("POST", "https://code.minimax.cn/mavis/api/v1/llm/v1/messages", json={"messages": []})
         await provider._rewrite_outgoing_headers(request)
-        self.assertEqual(request.url.host, "agent.minimax.io")
-        self.assertEqual(request.headers["Host"], "agent.minimax.io")
+        self.assertEqual(request.url.host, "code.minimax.io")
+        self.assertEqual(request.headers["Host"], "code.minimax.io")
         self.assertEqual(request.url.path, "/mavis/api/v1/llm/v1/messages")
         self.assertEqual(provider.get_current_key(), "cfg-tok")
         self.assertEqual(provider.resolve_request_headers()["Authorization"], "Bearer cfg-tok")

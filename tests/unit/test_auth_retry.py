@@ -91,7 +91,7 @@ class AuthRetryTests(OfflineAsyncTestCase):
                             self.assertNotIn(LOGIN_HINT, str(exc))
                     self.assertEqual(refresh.await_count, int(bool(initial)))
                     self.assertEqual(len(requests), int(bool(initial)) + int(bool(refreshed)))
-                    hosts = ("agent.minimax.cn", "agent.minimax.io") if api in ("matrix", "signed") else ("www.minimaxi.com", "platform.minimax.io")
+                    hosts = ("code.minimax.cn", "code.minimax.io") if api in ("matrix", "signed") else ("www.minimaxi.com", "platform.minimax.io")
                     for i, req in enumerate(requests):
                         self.assertEqual(req.url.host, hosts[i])
                         self.assertEqual(req.headers["authorization"], "Bearer " + (initial, refreshed)[i])

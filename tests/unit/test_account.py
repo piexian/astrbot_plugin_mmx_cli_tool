@@ -311,10 +311,10 @@ class IdentityTests(OfflineAsyncTestCase):
         await client._client.aclose()
 
         self.assertEqual(identity.real_user_id, "rid")
-        self.assertEqual(requests[0].url.host, "agent.minimax.cn")
-        self.assertEqual(requests[1].url.host, "agent.minimax.io")
+        self.assertEqual(requests[0].url.host, "code.minimax.cn")
+        self.assertEqual(requests[1].url.host, "code.minimax.io")
         # extra_info 也必须跟随切换后的区域
-        self.assertEqual(requests[2].url.host, "agent.minimax.io")
+        self.assertEqual(requests[2].url.host, "code.minimax.io")
 
 
 class FetchApiKeyTests(OfflineAsyncTestCase):

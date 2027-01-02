@@ -1,4 +1,4 @@
-"""Matrix MCP 网关客户端 — agent.minimax.cn / agent.minimax.io 的 /mavis/api/v1/mcp/* 工具。
+"""Matrix MCP 网关客户端 — code.minimax.cn / code.minimax.io 的 /mavis/api/v1/mcp/* 工具。
 
 对齐 @mavis/agent-tools 桌面端：Authorization: Bearer <OAuth access token>，
 User-Agent: MiniMaxAgent；生成类超时 10 分钟，其他 2 分钟。

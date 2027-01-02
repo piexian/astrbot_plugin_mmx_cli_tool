@@ -144,8 +144,8 @@ ACCOUNT_ORIGINS: dict[str, str] = {
 
 # Matrix MCP 网关区域 → 基础地址
 MATRIX_BASES: dict[str, str] = {
-    "cn": "https://agent.minimax.cn",
-    "global": "https://agent.minimax.io",
+    "cn": "https://code.minimax.cn",
+    "global": "https://code.minimax.io",
 }
 
 OAUTH_CLIENT_ID = "mcode-public"

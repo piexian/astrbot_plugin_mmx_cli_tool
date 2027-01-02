@@ -1,8 +1,9 @@
-"""MiniMax Code 公开模型目录与按模型地区推理档位。"""
+"""MiniMax Code 模型目录与各地区的模型推理档位。"""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from time import monotonic
@@ -134,37 +135,61 @@ def _parse_catalog(payload: Any, region: str) -> ModelCatalog | None:
     return ModelCatalog(model_ids, policies["minimax-m4"], ttl, policies=policies)
 
 
-async def fetch_model_catalog(region: str, transport: Any = None) -> ModelCatalog | None:
-    """读取无需登录的公开目录；网络或响应异常时交由缓存使用地区快照。"""
+async def fetch_model_catalog(
+    region: str, transport: Any = None, *, access_token: str = ""
+) -> ModelCatalog | None:
+    """优先读取登录账号的目录，鉴权被拒时再匿名查询一次。"""
     url = f"{MATRIX_BASES[region]}/mavis/api/v1/models"
     params = {"region": "en" if region == "global" else "cn", "buildEnv": "prod"}
+    auth = {"Authorization": f"Bearer {access_token}"} if access_token else {}
+
     try:
-        async with httpx.AsyncClient(timeout=10.0, transport=transport) as client:
-            response = await client.get(
-                url, params=params, headers={"Accept": "application/json"}
-            )
+        async with httpx.AsyncClient(
+            timeout=10.0, transport=transport, headers={"Accept": "application/json"}
+        ) as client:
+            response = await client.get(url, params=params, headers=auth)
+            if access_token and response.status_code in (401, 403):
+                logger.debug(f"[mmx] {region} 模型目录返回 {response.status_code}，改用匿名查询")
+                response = await client.get(url, params=params)
         response.raise_for_status()
         return _parse_catalog(response.json(), region)
     except (httpx.HTTPError, ValueError) as exc:
-        logger.debug(f"[mmx] {region} 公开模型目录不可用：{type(exc).__name__}")
+        logger.debug(f"[mmx] {region} 模型目录不可用：{type(exc).__name__}")
         return None
+
+
+@dataclass(frozen=True)
+class _CatalogEntry:
+    token_digest: bytes
+    expires_at: float
+    catalog: ModelCatalog
 
 
 class RegionalCatalogCache:
     def __init__(self, offline_models: list[str]) -> None:
         self._offline_models = tuple(offline_models)
-        self._entries: dict[str, tuple[float, ModelCatalog]] = {}
+        self._entries: dict[str, _CatalogEntry] = {}
         self._locks = {region: asyncio.Lock() for region in MATRIX_BASES}
 
     async def get(
-        self, region: str, fallback_models: Callable[[], Awaitable[list[str]]] | None = None
+        self,
+        region: str,
+        fallback_models: Callable[[], Awaitable[list[str]]] | None = None,
+        *,
+        access_token: str = "",
     ) -> ModelCatalog:
+        # 每个地区只保留最近一次查询，令牌变化后不复用旧账号或匿名目录。
+        token_digest = hashlib.sha256(access_token.encode()).digest()
         async with self._locks[region]:
             cached = self._entries.get(region)
-            if cached is not None and monotonic() < cached[0]:
-                return cached[1]
+            if (
+                cached is not None
+                and cached.token_digest == token_digest
+                and monotonic() < cached.expires_at
+            ):
+                return cached.catalog
 
-            catalog = await fetch_model_catalog(region)
+            catalog = await fetch_model_catalog(region, access_token=access_token)
             if catalog is None:
                 models = self._offline_models
                 if fallback_models is not None:
@@ -176,5 +201,7 @@ class RegionalCatalogCache:
                         logger.debug(f"[mmx] 备用模型列表不可用：{type(exc).__name__}")
                 offline = _offline_policies(region)
                 catalog = ModelCatalog(models, offline["minimax-m4"], policies=dict(offline))
-            self._entries[region] = monotonic() + catalog.ttl_seconds, catalog
+            self._entries[region] = _CatalogEntry(
+                token_digest, monotonic() + catalog.ttl_seconds, catalog
+            )
             return catalog
