@@ -26,7 +26,7 @@
 |------|:------:|:------:|
 | 图片、视频、语音合成、语音转文字、联网搜索、看图、文件管理、额度查询 | 可以用 | 可以用（登录后自动获取 API Key） |
 | 搜图、以图搜图、AI 音乐、AI 音效 | 没登录时用它顶替，但服务器可能不认，会提示你去登录 | 建议登录，最稳 |
-| MiniMax Code 对话、签到、积分查询 | 用不了 | 必须登录 |
+| MiniMax Code 对话、签到、积分查询、托管网站管理 | 用不了 | 必须登录 |
 
 既没填 API Key 也没登录时，第一行的功能都用不了；没登录时，最后一行的功能会提示你先 `/mmx login`。
 
@@ -41,7 +41,7 @@
 
 ## 功能一览
 
-AI 在对话中可以自动调用下面 18 个工具。
+AI 在对话中可以自动调用下面 21 个工具。
 
 | 工具 | 作用 | 使用条件 |
 |------|------|------|
@@ -53,6 +53,9 @@ AI 在对话中可以自动调用下面 18 个工具。
 | `mmx_file_upload` | 把插件数据目录或 AstrBot 临时目录里的文件传到 MiniMax 存储 | 仅管理员 |
 | `mmx_file_list` | 列出已传到 MiniMax 存储的文件 | 仅管理员 |
 | `mmx_file_delete` | 删除已传到 MiniMax 存储的文件 | 仅管理员 |
+| `mmx_website_read` | 列出托管网站，查看单个网站的主域名、副域名和域名数量上限 | 仅管理员，需登录 |
+| `mmx_website_domain` | 检查子域名是否可用，绑定新域名、切换主域名或解绑副域名 | 仅管理员，需登录 |
+| `mmx_website_rename` | 修改网站显示名称，保留原有访问链接 | 仅管理员，需登录 |
 | `mmx_speech_synthesize` | 文字转语音，可调音色、语速、音量、音高 | 所有人 |
 | `mmx_speech_voices` | 查看可用的音色 | 所有人 |
 | `mmx_speech_transcribe` | 语音转文字，可区分说话人、带时间戳，也能生成 SRT/WebVTT 字幕 | 所有人 |
@@ -67,6 +70,16 @@ AI 在对话中可以自动调用下面 18 个工具。
 ¹ 这四项优先使用你 `/mmx login` 登录的账号；没登录时会改用 API Key，但服务器不接受时会提示你先登录。
 
 聊天中的后台工具会先返回 AstrBot 任务编号，完成后由宿主唤醒原会话，AI 可按需发送本地文件。查视频或继续等待时，请传 MiniMax 返回的 `task_id`，不要传 AstrBot 的任务编号。停止本地等待不会撤回已提交的远端生成。
+
+### 管理托管网站的多个域名
+
+管理员先发送 `/mmx login` 登录 MiniMax Code，再在对话中告诉 AI 要操作哪个网站。例如，先说「列出我的托管网站，查看作品集的所有访问链接」，再说「检查 `my-site` 是否可用，如果可用就把它设为作品集的主域名」。
+
+- `mmx_website_read` 默认按更新时间从新到旧列出网站。把列表返回的 `node_id` 作为 `nodeId` 传入，就能查看该网站的 `domains` 和域名数量上限 `domain_limit`。`is_primary` 为 `true` 的条目是主域名。
+- `mmx_website_domain` 需要 `action` 和 `subdomain`。`subdomain` 只填 `my-site` 这样的子域名标签。`check` 可以省略 `nodeId`，查询账号是否支持自定义域名以及名称是否可用。`set` 和 `unbind` 都需要 `nodeId`。`set` 会把新绑定的域名或已有副域名设为主域名。`unbind` 只能解绑副域名。要移除原主域名，请先切换到另一个域名，每个网站至少保留一个域名。
+- `mmx_website_rename` 需要 `nodeId` 和新的显示名称 `displayName`。
+
+如果可选参数无效或多传了参数，工具会忽略这些参数，并在返回结果的 `warnings` 中说明原因。必填参数缺失或无效时，工具会直接报错。
 
 ## 指令用法
 
@@ -229,7 +242,7 @@ H3 编辑按 `--reference-image` 的顺序读取 1–16 张图。请指定 H3 �
 
 ## 安全说明
 
-- 文件相关的指令和工具（上传、列表、删除）只有管理员能用。
+- 只有管理员能使用文件管理指令和工具，以及托管网站管理工具。网站管理只使用登录账号的授权，不能用 API Key 代替。
 - 插件数据仍保存在 `data/plugin_data/astrbot_plugin_mmx_cli_tool/`，生成的媒体默认放在 AstrBot 临时目录。目录不可用时会报错，不会改用系统临时目录。
 - AstrBot 临时目录是所有插件共用的，除了聊天图片，还可能有其他插件的临时文件。打开 `allow_astrbot_temp_dir` 更方便（生成的图片可以直接再拿来用），关闭则更安全，但生成结果就不能再当输入了。
 - 日志里的 API Key 会被隐藏，只显示前 4 位和后 4 位。
@@ -277,6 +290,7 @@ astrbot_plugin_mmx_cli_tool/
 │   ├── oauth.py                # 账号登录（/mmx login）
 │   ├── account.py              # 账号积分、套餐与签到
 │   ├── matrix.py               # Agent 接口：搜图、以图搜图、音乐、音效
+│   ├── websites.py              # Agent 接口：托管网站和域名管理
 │   ├── media_transfer.py       # Agent 接口的文件上传下载
 │   ├── llm_provider.py         # MiniMax Code 对话供应商
 │   ├── canvas_store.py         # 工作台画布存储
@@ -291,6 +305,7 @@ astrbot_plugin_mmx_cli_tool/
 │   ├── search_tools.py         # 联网搜索
 │   ├── vision_tools.py         # 看图
 │   ├── file_tools.py           # 文件管理
+│   ├── website_tools.py        # 托管网站和域名管理
 │   ├── quota_tools.py          # 额度查询
 │   ├── image_search_tools.py   # 搜图
 │   ├── image_reverse_tools.py  # 以图搜图

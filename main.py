@@ -61,6 +61,7 @@ from .mmx.matrix import LOGIN_HINT, MatrixAPI
 from .mmx.account import MiniMaxCodeAccount
 from .mmx.media_transfer import MatrixMediaClient, MediaTransferError
 from .mmx.oauth import ApiKeyStore, OAuthClient, OAuthError, OAuthToken, TokenStore
+from .mmx.websites import WebsiteAPI
 from .mmx.web_api import EFFORT_LEVELS, MCodeWebAPI
 from .mmx.vision_input import extract_image_input, extract_image_inputs
 from .mmx.direct_command_args import (
@@ -111,6 +112,9 @@ from .tools import (
     ImageReverseSearchTool,
     GenerateMusicTool,
     GenerateSoundEffectTool,
+    WebsiteReadTool,
+    WebsiteDomainTool,
+    WebsiteRenameTool,
 )
 from .tools.image_reverse_tools import format_reverse_results
 from .tools.image_search_tools import search_and_download
@@ -366,6 +370,9 @@ class Main(star.Star):
         self._quota = QuotaAPI(self._client)
         self._speech = SpeechAPI(self._client)
         self._files = FileAPI(self._client)
+        self._websites = WebsiteAPI(
+            self._client, self._website_credentials, self._refresh_matrix_token
+        )
         self._transcription = TranscriptionService(
             SpeechToTextAPI(self._client),
             str(self._plugin_data_dir),
@@ -428,6 +435,9 @@ class Main(star.Star):
             self._reverse_image_tool,
             GenerateMusicTool(self._matrix, self._matrix_media, _cache_dir, operation=media_operation),
             GenerateSoundEffectTool(self._matrix, self._matrix_media, _cache_dir, operation=media_operation),
+            WebsiteReadTool(self._websites),
+            WebsiteDomainTool(self._websites),
+            WebsiteRenameTool(self._websites),
         ]
         context.add_llm_tools(*self._tools)
         self._background_tools = {t.name: t for t in self._tools if t.is_background_task}
@@ -539,6 +549,9 @@ class Main(star.Star):
         if not token and self._static_keys:
             return self._region, self._static_keys[0]
         return region, token
+
+    async def _website_credentials(self) -> tuple[str, str]:
+        return await self._matrix_oauth_credentials()
 
     async def _refresh_matrix_token(self) -> tuple[str, str]:
         return await self._matrix_oauth_credentials(force_refresh=True)

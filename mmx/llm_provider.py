@@ -311,7 +311,8 @@ class MiniMaxCodeProvider(ProviderAnthropic):
         self._auth_refresher = auth_refresher
         self._effort_getter = effort_getter or _module_effort
 
-        http_client = self._create_http_client(provider_config)
+        # AstrBot 4.30.5 can expose the Anthropic SDK's httpx2 client type here.
+        http_client: Any = self._create_http_client(provider_config)
         if http_client is None:
             from anthropic import _base_client as anthropic_base_client
 

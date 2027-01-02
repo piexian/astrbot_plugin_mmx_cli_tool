@@ -34,7 +34,7 @@
         v                         v                              v
  [入口层] main.py::Main                                mmx/web_api.py::MCodeWebAPI
           /mmx 指令处理器 + mmx/direct_command_args     工作台路由，直接调用 Main 持有的对象
-          18 个 FunctionTool (tools/)                             |
+          21 个 FunctionTool (tools/)                             |
         +-------------------------+------------------------------+
                                   v
  [封装层] mmx/apis/*.py  mmx/files.py     ImageAPI VideoAPI SpeechAPI QuotaAPI ...
@@ -55,7 +55,7 @@
 
 `main.py::Main` 的生命周期：
 
-- `__init__`：读配置；建数据目录和 `MiniMaxClient`（无 Key 用空串，1 个 Key 为固定 Key，多于 1 个用 `KeyPool`）；创建全部封装对象和 18 个工具并 `context.add_llm_tools(*self._tools)`。
+- `__init__`：读配置；建数据目录和 `MiniMaxClient`（无 Key 用空串，1 个 Key 为固定 Key，多于 1 个用 `KeyPool`）；创建全部封装对象和 21 个工具并 `context.add_llm_tools(*self._tools)`。
 - `initialize`：同步登录 Key、工作台路由和供应商，调用 `context.service.provide((MiniMaxProtocol, self._service))`，按配置启动后台任务并更新业务就绪状态。宿主在初始化成功后发布服务。
 - `terminate`：宿主撤销服务句柄后，插件立即拒收新调用，唤醒等待 Key 的调用者，取消并排空本实例的业务和后台媒体调用。签到、Key 池额度刷新和工作台 OAuth 轮询也会取消并等待退出，然后才关闭客户端。重复卸载等待同一个清理任务。
 
@@ -69,6 +69,7 @@
 | `mmx/endpoints.py` | 全部端点 URL 构造、区域表（`REGIONS`、`ACCOUNT_ORIGINS`、`MATRIX_BASES`）、OAuth 常量 |
 | `mmx/oauth.py` | `OAuthClient` 设备授权 + PKCE、`OAuthToken`、`TokenStore`（`auth.json`）、`ApiKeyStore`（`open_api_key.json`） |
 | `mmx/account.py` | `MiniMaxCodeAccount`：签名请求，身份、积分、套餐余量、签到，以及取登录账号的 API Key |
+| `mmx/websites.py` | `WebsiteAPI`：托管网站列表、详情、改名和域名管理，使用 OAuth 令牌 |
 | `mmx/matrix.py` | `MatrixAPI`：Matrix 网关工具调用（搜图、以图搜图、音乐、音效、上传地址） |
 | `mmx/media_transfer.py` | `MatrixMediaClient`：内联或 OSS 直传上传、流式下载、`MediaTransferError` |
 | `mmx/llm_provider.py` | MiniMax Code 对话供应商 `MiniMaxCodeProvider`、适配器类型注册、云端模型目录 |
@@ -109,6 +110,7 @@
 | `tools/search_tools.py` | `WebSearchTool`（`mmx_web_search`） |
 | `tools/vision_tools.py` | `DescribeImageTool`（`mmx_describe_image`） |
 | `tools/file_tools.py` | `UploadFileTool`、`ListFilesTool`、`DeleteFileTool`（`mmx_file_upload`、`mmx_file_list`、`mmx_file_delete`，仅管理员） |
+| `tools/website_tools.py` | `WebsiteReadTool`、`WebsiteDomainTool`、`WebsiteRenameTool`（`mmx_website_read`、`mmx_website_domain`、`mmx_website_rename`，仅管理员且需 OAuth 登录） |
 | `tools/quota_tools.py` | `CheckQuotaTool`（`mmx_check_quota`） |
 | `tools/image_search_tools.py` | `SearchImagesTool`（`mmx_search_images`），以及它与指令共用的 `search_and_download` |
 | `tools/image_reverse_tools.py` | `ImageReverseSearchTool`（`mmx_image_reverse_search`）、`format_reverse_results` |
@@ -127,6 +129,8 @@
 | 用于哪些功能 | 开放平台功能：图片、视频、语音合成、转写、联网搜索、看图、文件、额度（都经 `MiniMaxClient`）；没有 OAuth 令牌时，Matrix 网关兜底用第一个 Key | Matrix 网关、账号接口（身份、积分、套餐余量、签到）、MiniMax Code 对话；开放平台接口不接受它（实测返回 base_resp 1004） | 与配置的 API Key 相同的开放平台功能；不用于 Matrix 网关 |
 | 区域取值 | 配置项 `region`（`cn` 或 `global`）；`base_url` 非空时覆盖地址 | 登录时选择的区域，存于令牌的 `region`；换区域需重新登录 | 登录区域对应的 `REGIONS` 地址，不读 `region` 配置；`base_url` 非空时仍以它为准 |
 | 刷新与失效 | 不刷新；失效表现为 401/403，归为 `ErrorCategory.AUTH` | 距到期不足 60 秒时取用前刷新；401/403 时强制刷新并重试一次；刷新被服务端明确拒绝才清除登录态，临时故障保留令牌 | 不自动刷新；与 login epoch 绑定，重新登录后重取；登出时删除；中途失效需重新 `/mmx login` |
+
+托管网站管理属于 OAuth 账号接口，只接受 `auth.json` 中的登录令牌，不使用配置或登录后获取的 API Key。国内和国际站分别调用 `code.minimax.cn` 与 `code.minimax.io` 的 `/mavis/api/v1/drive/websites/`。
 
 取舍规则：
 
@@ -241,7 +245,7 @@ OAuth 登录（`mmx/oauth.py::OAuthClient`）：
 LLM 工具的 JSON 形态：
 
 - 成功：`{"ok": true, ...}`。
-- 参数缺失或互斥：`{"ok": false, "error", "hint", "example"}`；视频、语音合成缺 `text`、看图缺图片这几类还带 `docs`（MiniMax 官方文档链接）；视频模式冲突直接返回 `VideoInputError.payload`。
+- 参数缺失或互斥：`{"ok": false, "error", "hint", "example"}`；视频、语音合成缺 `text`、看图缺图片这几类还带 `docs`（MiniMax 官方文档链接）；视频模式冲突直接返回 `VideoInputError.payload`。托管网站工具会把被忽略的可选参数名称写入成功结果顶层的 `warnings`。
 - 调用失败：`{"ok": false, "error": "<动作>失败: <异常文本>"}`，没有 `hint`；转写工具的失败结果另带 `category` 与 `retryable`。非管理员调用文件工具：`error` 为"权限不足"，带 `hint`。
 - 工具并不保证永不抛异常：图片工具里解析本地路径的步骤在 `try` 之外，越界路径会以 `ValueError` 抛给 AstrBot。
 
@@ -308,6 +312,7 @@ LLM 工具的 JSON 形态：
 
 - `@dataclass class XxxTool(FunctionTool)`；`__init__` 调 `super().__init__(name=..., description=..., parameters=object_parameters({...}, required=[...]))`，再保存封装对象、`data_dir`、`cache_dir`、`extra_allowed_dirs`。
 - 工具名以 `mmx_` 开头，描述和参数说明目前是英文；参数键是 camelCase；`async def call(self, context, **kwargs)` 返回 `tool_result(json.dumps(..., ensure_ascii=False))`。
+- 托管网站工具 `mmx_website_read`、`mmx_website_domain` 和 `mmx_website_rename` 仅管理员可调用，且只使用 OAuth 登录令牌。`read` 省略 `nodeId` 时按更新时间倒序列出网站，传入 `nodeId` 时读取详情。`domain` 的 `action` 为 `check`、`set` 或 `unbind`，`subdomain` 只接受子域名标签。`rename` 修改显示名称，不改变域名。无效可选参数和未知参数会被忽略，并在顶层 `warnings` 列出字段名；必填参数缺失或非法时直接返回参数错误。
 
 辅助函数：
 
@@ -317,7 +322,7 @@ LLM 工具的 JSON 形态：
 
 注册：
 
-- `Main.__init__` 构造 `self._tools`（18 个）并 `context.add_llm_tools(*self._tools)`。
+- `Main.__init__` 构造 `self._tools`（21 个）并 `context.add_llm_tools(*self._tools)`。托管网站工具共 3 个，和文件工具一样只在 `call` 开头检查管理员身份。
 - 生图、音乐、音效、视频生成和等待工具声明 `is_background_task=True`。4.30.4 为每个事件新建权限包装，但不复制后台标志。`on_using_llm_tool` 核对 `tool_ref` 后为本次调用设置包装的标志，不修改原工具。同一包装按序调用时，只有视频生成的布尔 `noWait=true` 走前台。权限检查、后台编号和唤醒均由宿主负责；`send_to_user=False` 时宿主直接返回结果。
 - `mmx_generate_video(noWait=true)` 只返回远端任务 ID 和模型，不轮询或唤醒。默认生成与 `mmx_video_task_wait` 共用按原模型等待和下载的逻辑，等待工具不重新提交。
 - `/mmx music` 和 `/mmx video` 将任务登记到 `active_event_registry`，用插件的媒体 operation 跟踪至回送结束。附件在前台按来源解析；后台通过 `context.send_message` 投递到原 UMO，不支持主动发送的平台使用原事件回复。WebChat 的活动流和历史都接收视频文件；音乐仍用语音组件，历史直接复制已下载的 MP3/WAV，不经过 FFmpeg。直接指令不唤醒 Agent，`--no-wait`/`--async` 只在前台提交视频。
