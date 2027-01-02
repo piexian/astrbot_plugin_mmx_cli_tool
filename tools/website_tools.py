@@ -108,6 +108,8 @@ class WebsiteReadTool(FunctionTool):
             raw_node_id = kwargs["nodeId"]
             if isinstance(raw_node_id, str):
                 node_id = raw_node_id.strip()
+                if not node_id:
+                    warnings.append("已忽略无效的 nodeId")
             else:
                 warnings.append("已忽略无效的 nodeId")
         if node_id:

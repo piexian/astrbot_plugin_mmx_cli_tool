@@ -151,6 +151,17 @@ class WebsiteToolTests(HostCase):
             result["data"]["state"]["domains"][0]["is_primary"], True
         )
 
+    async def test_empty_read_node_id_is_reported_and_ignored(self):
+        self.responses.append(httpx.Response(200, json={"websites": []}))
+        result = await self.call("read", nodeId=" ")
+        self.assertTrue(result["ok"])
+        self.assertIn("nodeId", " ".join(result["warnings"]))
+        self.assert_request(
+            "/minimax-cloud/api/v1/drive/websites",
+            method="GET",
+            query="offset=0&limit=100&sort_by=updated_at&sort_order=desc",
+        )
+
     async def test_check_alias_with_and_without_site_and_plan(self):
         self.responses.extend([
             httpx.Response(200, json={"code": 0, "availability": 0}),
