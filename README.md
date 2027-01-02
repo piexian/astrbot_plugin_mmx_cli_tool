@@ -75,15 +75,9 @@ AI 在对话中可以自动调用下面 23 个工具。
 
 ### 管理托管网站的多个域名
 
-管理员先发送 `/mmx login` 登录 MiniMax Code，再在对话中告诉 AI 要操作哪个网站。例如，先说「列出我的托管网站，查看作品集的所有访问链接」，再说「检查 `my-site` 是否可用，如果可用就把它设为作品集的主域名」。
+管理员登录 MiniMax Code 后，可以让 AI 管理托管网站。当前支持查看网站和域名、检查和管理多个自定义域名、修改网站名称、查询访问流量、取消发布和重新发布网站。
 
-- `mmx_website_read` 默认按更新时间从新到旧列出网站。把列表返回的 `node_id` 作为 `nodeId` 传入，就能查看该网站的 `domains` 和域名数量上限 `domain_limit`。`is_primary` 为 `true` 的条目是主域名。
-- `mmx_website_domain` 需要 `action` 和 `subdomain`。`subdomain` 只填 `my-site` 这样的子域名标签。`check` 可以省略 `nodeId`，查询账号是否支持自定义域名以及名称是否可用。`set` 和 `unbind` 都需要 `nodeId`。`set` 会把新绑定的域名或已有副域名设为主域名。`unbind` 只能解绑副域名。要移除原主域名，请先切换到另一个域名，每个网站至少保留一个域名。
-- `mmx_website_rename` 需要 `nodeId` 和新的显示名称 `displayName`。
-- `mmx_website_traffic` 需要 `nodeId`，可以用 `days` 选择 7 天或 30 天，用 `granularity` 选择 `hour` 或 `day`。
-- `mmx_website_lifecycle` 需要 `nodeId` 和 `action`。`unpublish` 会取消发布，`republish` 会重新发布，`publish` 是兼容写法，会调用重新发布接口。
-
-如果可选参数无效或多传了参数，工具会忽略这些参数，并在返回结果的 `warnings` 中说明原因。必填参数缺失或无效时，工具会直接报错。
+这些功能仅管理员可用。
 
 ## 指令用法
 
