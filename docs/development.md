@@ -46,9 +46,9 @@
  [MiniMax 开放平台] api.minimaxi.com (cn) / api.minimax.io (global)
 
  旁路（不经过封装层）:
-   Matrix 网关   tools 或 main.py -> mmx/matrix.py (+ media_transfer.py) -> MiniMaxClient.request(绝对 URL, OAuth 令牌) -> agent.minimax.cn / .io
-   账号接口      main.py 或 web_api -> mmx/account.py -> MiniMaxClient.request(签名头, OAuth 令牌) -> agent.minimax.* / 账号后台
-   LLM 供应商    AstrBot 供应商体系 -> mmx/llm_provider.py (自带 httpx 客户端，不经 MiniMaxClient) -> agent.minimax.cn / .io 的 /mavis/api/v1/llm
+   Matrix 网关   tools 或 main.py -> mmx/matrix.py (+ media_transfer.py) -> MiniMaxClient.request(绝对 URL, OAuth 令牌) -> code.minimax.cn / .io
+   账号接口      main.py 或 web_api -> mmx/account.py -> MiniMaxClient.request(签名头, OAuth 令牌) -> code.minimax.* / 账号后台
+   LLM 供应商    AstrBot 供应商体系 -> mmx/llm_provider.py (自带 httpx 客户端，不经 MiniMaxClient) -> code.minimax.cn / .io 的 /mavis/api/v1/llm
    工作台后端    web_api 另外直接调用 Matrix、账号接口、QuotaAPI、VisionAPI
    原生服务      其他插件 -> context.service -> mmx/plugin_service.py::MiniMaxService -> 同一批业务对象
 ```
@@ -340,9 +340,10 @@ LLM 工具的 JSON 形态：
 注册与协议：
 
 - `Main.initialize` 在 AstrBot 的[供应商类型列表](images/add-provider-minimax-code.png)注册 `minimax_code`：同一适配器类可以重复注册，其他类占用同名类型时报错且不发布服务。回滚和卸载只清理仍归本实例的注册、供应商和回调。
-- `MiniMaxCodeProvider` 继承 AstrBot 的 `ProviderAnthropic`，用 Claude Messages 协议直连 `agent.minimax.cn` / `agent.minimax.io` 的 `/mavis/api/v1/llm`。
-- 提供商源里的 API Base URL 与 API Key 只是占位提醒（`API_BASE_PLACEHOLDER`、`API_KEY_NOTICE`），实际令牌由插件注入；令牌到期或遇到 401 时自动刷新并重试（第 4 节）。
-- 「获取模型列表」和首次 M4 / DeepSeek-Flash 请求共用当前地区的公开目录 `/mavis/api/v1/models`，按 `ttlSeconds` 缓存。目录不可用时，插件缓存地区快照 300 秒。其他模型的对话不拉目录。
+- `MiniMaxCodeProvider` 继承 AstrBot 的 `ProviderAnthropic`，用 Claude Messages 协议直连 `code.minimax.cn` / `code.minimax.io` 的 `/mavis/api/v1/llm`。
+- 提供商源里的 API Base URL 与 API Key 只是占位提醒（`API_BASE_PLACEHOLDER`、`API_KEY_NOTICE`），实际令牌由插件注入。对话遇到 401 时，插件会刷新令牌并重试一次（第 4 节）。
+- 「获取模型列表」和 M4、DeepSeek-Flash 的推理档位共用 `/mavis/api/v1/models`。插件优先使用当前账号的 OAuth 令牌，查询前按需刷新距到期不足 60 秒的令牌。未登录或刷新失败时，插件匿名查询。带令牌的查询如果返回 401 或 403，插件会去掉令牌再请求一次。
+- 插件按 `ttlSeconds` 缓存目录，每个地区只保留最近一次结果。切换账号、登出或更新访问令牌后，插件会重新查询。目录不可用时，插件缓存地区快照 300 秒。其他模型的对话不拉目录。
 - 在线列表保留目录排序并过滤 `enabled: false` 的模型；离线列表包含 M3.1-Flash、M3、M4 和 DeepSeek-Flash。M3.1-Flash 仍是插件默认模型，两个 M3 模型按 512000 注册。M4 与 DeepSeek-Flash 按 400000 注册，目录另有 1000000 可选。
 - 普通和流式请求都按实际模型选择策略。M4 与 DeepSeek-Flash 省略 `thinking`，在 `output_config` 中只设置 `effort`。显式档位按目录对应模型的 `effort_options` 校验；未指定时读取工作台设置。`default` 跟随对应模型的 `default_effort`，离线快照中 M4 为国内站 `default`、国际站 `max`，DeepSeek-Flash 两站均为 `default`。
 - 区域：请求区域只跟随 `/mmx login` 的登录区域，提供商源配置里不再需要 `region`（旧配置里的该字段被忽略，未登录时兜底国内站）。实现是出站请求的 httpx 事件钩子 `_rewrite_outgoing_headers`：按当前登录区域改写目标主机，路径和查询不变，所以切换区域无需重载。

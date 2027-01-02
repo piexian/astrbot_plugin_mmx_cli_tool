@@ -82,7 +82,7 @@ class MatrixAPITests(OfflineAsyncTestCase):
         req = client.requests[0]
         self.assertEqual("tok1", req["api_key_override"])
         self.assertEqual(
-            "https://agent.minimax.cn/mavis/api/v1/mcp/image_reverse_search", req["url"]
+            "https://code.minimax.cn/mavis/api/v1/mcp/image_reverse_search", req["url"]
         )
         self.assertEqual({"image_url": "https://x.example.com/a.jpg"}, req["body"])
 

@@ -244,8 +244,8 @@ const { items: reverseMatches, replace: setReverseMatches } = useResultList<Reve
   },
   {
     title: 'Canvas Document V1 Specification — Normalized Region Annotations',
-    link: 'https://agent.minimax.cn/docs/canvas-annotations',
-    source: 'agent.minimax.cn',
+    link: 'https://code.minimax.cn/docs/canvas-annotations',
+    source: 'code.minimax.cn',
     snippet: 'Defines CanvasFileNodeV1 and CanvasImageAnnotationV1 for interactive multi-modal agent feedback loops.',
   },
 ]);

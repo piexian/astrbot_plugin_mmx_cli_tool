@@ -39,7 +39,7 @@ PROVIDER_ID = "mmx_minimax_code"
 PROVIDER_TYPE = "minimax_code"
 PROVIDER_SOURCE_ID = "mmx_minimax_code"
 MANAGED_BY = "astrbot_plugin_mmx_cli_tool"
-#: 注册顺序保留既有默认模型；在线列表使用公开目录自己的排序。
+#: 注册顺序保留既有默认模型；在线列表使用当前账号的目录顺序。
 DEFAULT_CONTEXT_TOKENS = 512_000
 MODEL_CONTEXT_TOKENS = {
     "MiniMax-M3.1-Flash": DEFAULT_CONTEXT_TOKENS,
@@ -49,7 +49,7 @@ MODEL_CONTEXT_TOKENS = {
 }
 DEFAULT_MODELS = list(MODEL_CONTEXT_TOKENS)
 #: WebUI 提供商源表单展示的占位/提醒（实际请求由插件覆盖）
-API_BASE_PLACEHOLDER = "由插件按登录区域自动注入（agent.minimax.cn / agent.minimax.io）"
+API_BASE_PLACEHOLDER = "由插件按登录区域自动注入（code.minimax.cn / code.minimax.io）"
 API_KEY_NOTICE = "此处无需 API Key：令牌由插件 /mmx login 的 OAuth 登录态接管"
 
 #: 官方客户端未配置 agent_id 时固定发送 main。
@@ -132,6 +132,7 @@ async def _module_refresh() -> None:
 _module_token_getter: Callable[[], str] = _empty_token_getter
 _module_token_refresher: Callable[[], Awaitable[None]] | None = None
 _module_models_fetcher: Callable[[], Awaitable[list[str]]] | None = None
+_module_catalog_credentials: Callable[[], Awaitable[tuple[str, str]]] | None = None
 _module_credentials_getter: Callable[[], tuple[str, str]] | None = None
 _module_region_getter: Callable[[], str] | None = None
 _module_effort_getter: Callable[[], str] = _default_effort
@@ -161,13 +162,16 @@ def set_token_source(
     credentials_getter: Callable[[], tuple[str, str]] | None = None,
     region_getter: Callable[[], str] | None = None,
     effort_getter: Callable[[], str] | None = None,
+    catalog_credentials_getter: Callable[[], Awaitable[tuple[str, str]]] | None = None,
 ) -> None:
     """绑定配置模式实例的令牌、刷新、模型、登录会话、区域与工作台档位来源。"""
     global _module_token_getter, _module_token_refresher, _module_models_fetcher
     global _module_credentials_getter, _module_region_getter, _module_effort_getter
+    global _module_catalog_credentials
     _module_token_getter = getter
     _module_token_refresher = refresher
     _module_models_fetcher = models_fetcher
+    _module_catalog_credentials = catalog_credentials_getter
     _module_credentials_getter = credentials_getter
     _module_region_getter = region_getter
     _module_effort_getter = effort_getter or _default_effort
@@ -177,11 +181,13 @@ def clear_token_source(getter: Callable[[], str] | None = None) -> None:
     global _module_token_getter, _module_token_refresher
     global _module_models_fetcher, _catalog_cache
     global _module_credentials_getter, _module_region_getter, _module_effort_getter
+    global _module_catalog_credentials
     if getter is not None and _module_token_getter != getter:
         return
     _module_token_getter = _empty_token_getter
     _module_token_refresher = None
     _module_models_fetcher = None
+    _module_catalog_credentials = None
     _module_credentials_getter = None
     _module_region_getter = None
     _module_effort_getter = _default_effort
@@ -269,6 +275,7 @@ class MiniMaxCodeProvider(ProviderAnthropic):
         credentials_getter: Callable[[], tuple[str, str]] | None = None,
         region_getter: Callable[[], str] | None = None,
         effort_getter: Callable[[], str] | None = None,
+        catalog_credentials_getter: Callable[[], Awaitable[tuple[str, str]]] | None = None,
     ) -> None:
         """支持插件直连与 AstrBot 配置模式构造。
 
@@ -297,6 +304,7 @@ class MiniMaxCodeProvider(ProviderAnthropic):
             auth_refresher = _module_refresh
         self._token_getter = token_getter
         self._credentials_getter = credentials_getter
+        self._catalog_credentials_getter = catalog_credentials_getter
         self._fallback_login_epoch = secrets.token_hex(16)
         self._region = region
         self._region_getter = region_getter or _module_region
@@ -344,9 +352,27 @@ class MiniMaxCodeProvider(ProviderAnthropic):
             provider_type=ProviderType.CHAT_COMPLETION,
         )
 
+    async def _model_catalog(self) -> tuple[str, model_catalog.ModelCatalog]:
+        token, login_epoch = self._credentials()
+        get_login = self._catalog_credentials_getter
+        if get_login is None and self._credentials_getter is _module_credentials:
+            get_login = _module_catalog_credentials
+        region = self._current_region()
+        if token and get_login is not None:
+            login_region, token = await get_login()
+            if token:
+                region = login_region
+
+        catalog = await _catalog_cache.get(
+            region, _module_models_fetcher, access_token=token
+        )
+        if token and self._credentials()[1] != login_epoch:
+            raise MiniMaxError(ErrorCategory.AUTH, "MiniMax 账号已切换，请重试")
+        return region, catalog
+
     async def get_models(self) -> list[str]:
-        """按当前区域的公开目录顺序列出模型。"""
-        catalog = await _catalog_cache.get(self._current_region(), _module_models_fetcher)
+        """按当前账号所在地区的目录顺序列出模型。"""
+        _, catalog = await self._model_catalog()
         return list(catalog.models)
 
     def get_current_key(self) -> str:
@@ -551,8 +577,7 @@ class MiniMaxCodeProvider(ProviderAnthropic):
             provider.provider_config = self.provider_config.copy()
             provider._configure_model_body(model)
         if provider._body.uses_catalog:
-            region = self._current_region()
-            catalog = await _catalog_cache.get(region, _module_models_fetcher)
+            region, catalog = await self._model_catalog()
             provider._body.apply_catalog(
                 payloads, catalog.policy_for(model, region),
                 provider.thinking_config, provider._effort_getter,

@@ -79,7 +79,7 @@ class NativePayloadTests(ChatCase):
                             await provider.text_chat(prompt="hi", model=model)
                     self.assertEqual(len(requests), 1)
                     url, body = requests.pop()
-                    host = "agent.minimax.cn" if region == "cn" else "agent.minimax.io"
+                    host = "code.minimax.cn" if region == "cn" else "code.minimax.io"
                     self.assertEqual(url.host, host)
                     self.assertEqual(url.path, "/mavis/api/v1/llm/v1/messages")
                     self.assertEqual((body["model"], body["stream"]), (model, stream))

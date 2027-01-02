@@ -18,17 +18,14 @@ from urllib.parse import quote, urlencode
 
 from .auth_retry import run_with_auth_retry
 from .client import MiniMaxClient
+from .endpoints import MATRIX_BASES
 from .errors import ErrorCategory, MiniMaxError
 
 #: 签名盐与 yy 后缀（new-api 实测值，来自官方客户端 transport.js）
 _SIGNATURE_SALT = "I*7Cf%WZ#S&%1RlZJ&C2"
 _YY_SUFFIX = "ooui"
 
-#: 账户域：matrix（身份/签到/积分明细）与 open platform（余量/积分池）
-_MATRIX_ORIGINS = {
-    "cn": "https://agent.minimax.cn",
-    "global": "https://agent.minimax.io",
-}
+#: 套餐余量和积分池使用开放平台域名。
 _OPEN_ORIGINS = {
     "cn": "https://www.minimaxi.com",
     "global": "https://platform.minimax.io",
@@ -282,7 +279,7 @@ class MiniMaxCodeAccount:
         return await self._identity()
 
     async def _identity(self) -> AccountIdentity:
-        info = await self._signed_request("GET", _MATRIX_ORIGINS, "/v1/api/user/info")
+        info = await self._signed_request("GET", MATRIX_BASES, "/v1/api/user/info")
         user_info = info.get("userInfo")
         identity = AccountIdentity()
         if isinstance(user_info, dict):
@@ -301,7 +298,7 @@ class MiniMaxCodeAccount:
 
         try:
             extra = await self._signed_request(
-                "POST", _MATRIX_ORIGINS, "/matrix/api/v1/user/get_user_extra_info", body={}
+                "POST", MATRIX_BASES, "/matrix/api/v1/user/get_user_extra_info", body={}
             )
         except MiniMaxError:
             return identity
@@ -382,7 +379,7 @@ class MiniMaxCodeAccount:
         for page in range(1, max_pages + 1):
             payload = await self._signed_request(
                 "GET",
-                _MATRIX_ORIGINS,
+                MATRIX_BASES,
                 "/minimax-cloud/api/v1/credit/details",
                 extra_query=[
                     ("page_number", str(page)),
@@ -412,11 +409,11 @@ class MiniMaxCodeAccount:
     async def signin_status(self) -> dict[str, Any]:
         """签到状态（days 列表，含 is_today 与 status）。"""
         return await self._signed_request(
-            "GET", _MATRIX_ORIGINS, "/minimax-cloud/api/v1/signin/status"
+            "GET", MATRIX_BASES, "/minimax-cloud/api/v1/signin/status"
         )
 
     async def signin_claim(self) -> dict[str, Any]:
         """领取当日签到；上游按天幂等（重复领取返回当日同一 claim_id）。"""
         return await self._signed_request(
-            "POST", _MATRIX_ORIGINS, "/minimax-cloud/api/v1/signin/claim", body={}
+            "POST", MATRIX_BASES, "/minimax-cloud/api/v1/signin/claim", body={}
         )

@@ -5,6 +5,9 @@ from importlib.util import module_from_spec
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
+from tests.integration.catalog import catalog_transport, public_catalog
 from tests.integration.host import HostCase, llm_provider, main, new_context
 from astrbot_plugin_mmx_cli_tool.mmx.oauth import OAuthToken
 
@@ -181,11 +184,38 @@ class PluginRegistrationTests(HostCase):
         self.assertIsNot(second, first)
         self.assertEqual(second._region, "global")
         self.assertEqual(
-            second.base_url, "https://agent.minimax.io/mavis/api/v1/llm"
+            second.base_url, "https://code.minimax.io/mavis/api/v1/llm"
         )
         self.assertEqual(manager.provider_insts, [second])
         self.assertIs(manager.inst_map["mmx_minimax_code"], second)
         first.terminate.assert_awaited_once()
+
+    async def test_model_catalog_refreshes_expired_oauth_and_never_uses_static_key(self):
+        context, _, _ = provider_context()
+        plugin = main.Main(context, {"api_key": ["static-key"]})
+        await self.initialize(plugin)
+        configured = llm_provider.MiniMaxCodeProvider()
+        self.addAsyncCleanup(configured.terminate)
+        calls = []
+
+        def handler(request):
+            auth = request.headers.get("Authorization")
+            calls.append(auth)
+            name = "member" if auth else "public"
+            return httpx.Response(200, json=public_catalog({name: {}}))
+
+        self.enterContext(catalog_transport(llm_provider, handler))
+        self.assertEqual(await configured.get_models(), ["public"])
+        plugin._token_store.save(OAuthToken("old", "r", 0, login_epoch="login"))
+        refreshed = OAuthToken("fresh", "r2", 9e9, login_epoch="login")
+        plugin._oauth.refresh = AsyncMock(return_value=refreshed)
+        self.assertEqual(await configured.get_models(), ["member"])
+        plugin._oauth.refresh.assert_awaited_once_with("r", "cn", login_epoch="login")
+        self.assertEqual(plugin._token_store.load(), refreshed)
+
+        await plugin._register_llm_provider()
+        self.assertEqual(await plugin._llm_provider.get_models(), ["member"])
+        self.assertEqual(calls, [None, "Bearer fresh"])
 
     async def test_initialize_migrates_legacy_login_epoch(self):
         context, _, _ = provider_context()
@@ -265,6 +295,22 @@ class ProviderSourceTests(HostCase):
         self.assertEqual(len(config["provider_sources"]), 1)
         self.assertEqual(len(config["provider"]), 4)
 
+
+    async def test_only_migrate_managed_legacy_api_base_placeholder(self):
+        context, config, _ = provider_context()
+        plugin = main.Main(context, {"api_key": ["k"]})
+        await self.initialize(plugin)
+        source = config["provider_sources"][0]
+        source["api_base"] = "由插件按登录区域自动注入（agent.minimax.cn / agent.minimax.io）"
+        await plugin._ensure_provider_source()
+        self.assertEqual(source["api_base"], llm_provider.API_BASE_PLACEHOLDER)
+        self.assertIn("code.minimax.cn", source["api_base"])
+        self.assertEqual(config.save_config_async.await_count, 2)
+
+        source["api_base"] = "https://custom.example"
+        await plugin._ensure_provider_source()
+        self.assertEqual(source["api_base"], "https://custom.example")
+        self.assertEqual(config.save_config_async.await_count, 2)
 
     async def test_provider_source_save_failure_retries_on_next_sync(self):
         context, config, _ = provider_context()

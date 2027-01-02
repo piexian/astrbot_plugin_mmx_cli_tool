@@ -39,8 +39,8 @@ function createOfflinePreviewResponse(): PluginLogsResponse {
       http: {
         client: 'minimax_api',
         method: 'GET',
-        url: 'https://agent.minimax.cn/minimax-cloud/api/v1/credit/details?app_id=3001&region=cn',
-        host: 'agent.minimax.cn',
+        url: 'https://code.minimax.cn/minimax-cloud/api/v1/credit/details?app_id=3001&region=cn',
+        host: 'code.minimax.cn',
         path: '/minimax-cloud/api/v1/credit/details?app_id=3001&region=cn',
         status_code: 200,
         ok: true,
@@ -90,8 +90,8 @@ function createOfflinePreviewResponse(): PluginLogsResponse {
       http: {
         client: 'llm_provider',
         method: 'POST',
-        url: 'https://agent.minimax.cn/mavis/api/v1/llm/v1/messages',
-        host: 'agent.minimax.cn',
+        url: 'https://code.minimax.cn/mavis/api/v1/llm/v1/messages',
+        host: 'code.minimax.cn',
         path: '/mavis/api/v1/llm/v1/messages',
         status_code: 200,
         ok: true,

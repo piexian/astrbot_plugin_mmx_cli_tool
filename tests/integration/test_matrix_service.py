@@ -44,7 +44,7 @@ class MatrixServiceTests(HostCase):
             return httpx.Response(200)
         self.assertEqual("POST", request.method)
         self.assertEqual("Bearer offline-oauth", request.headers["authorization"])
-        prefix = "https://agent.minimax.cn/mavis/api/v1/mcp/"
+        prefix = "https://code.minimax.cn/mavis/api/v1/mcp/"
         self.assertTrue(str(request.url).startswith(prefix))
         tool = str(request.url).removeprefix(prefix)
         payload = {

@@ -461,6 +461,7 @@ class Main(star.Star):
                 self._provider_token,
                 self._provider_refresh,
                 credentials_getter=self._provider_credentials,
+                catalog_credentials_getter=self._matrix_oauth_credentials,
                 region_getter=self._provider_region,
                 effort_getter=self._provider_effort,
             )
@@ -742,6 +743,7 @@ class Main(star.Star):
             token_getter=self._provider_token,
             auth_refresher=self._provider_refresh,
             credentials_getter=self._provider_credentials,
+            catalog_credentials_getter=self._matrix_oauth_credentials,
             region_getter=self._provider_region,
             effort_getter=self._provider_effort,
         )
@@ -864,6 +866,9 @@ class Main(star.Star):
                     "managed_by": MANAGED_BY,
                 }
             )
+            dirty = True
+        elif existing.get("api_base") == "由插件按登录区域自动注入（agent.minimax.cn / agent.minimax.io）":
+            existing["api_base"] = API_BASE_PLACEHOLDER
             dirty = True
 
         providers = config.setdefault("provider", [])

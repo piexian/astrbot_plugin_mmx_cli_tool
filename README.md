@@ -160,7 +160,7 @@ H3 编辑按 `--reference-image` 的顺序读取 1–16 张图。请指定 H3 �
 
 ## MiniMax Code 对话与签到
 
-先 `/mmx login` 登录，再在会话或 Agent 设置中选择 MiniMax Code 模型。对话走官方通道（`agent.minimax.cn` / `agent.minimax.io`），消耗订阅额度与签到积分；区域跟随登录，令牌到期自动刷新。
+先 `/mmx login` 登录，再在会话或 Agent 设置中选择 MiniMax Code 模型。对话走官方通道（`code.minimax.cn` / `code.minimax.io`），消耗订阅额度与签到积分；区域跟随登录。插件在查询模型、调用 Matrix 工具或访问账号接口时按需刷新临期令牌，对话遇到 401 时刷新并重试一次。
 
 提供商源二选一（提供商源就是 AstrBot「模型供应商」页里的一个供应商配置）：
 
@@ -169,7 +169,7 @@ H3 编辑按 `--reference-image` 的顺序读取 1–16 张图。请指定 H3 �
 
 ![在「新建模型提供商」窗口里选择 minimax_code](docs/images/add-provider-minimax-code.png)
 
-源里的 API Base URL 和 API Key 是占位符，无需填写。「获取模型列表」优先按公开目录的顺序显示；离线时也能列出 M4 与 DeepSeek-Flash。M4 与 DeepSeek-Flash 注册时的上下文窗口为 400000，公开目录另有 1000000 可选；两个 M3 模型仍默认 512000。若 `mmx_minimax_code` 已被其他类型的源占用，插件不会覆盖，会在工作台提示并改为运行时注册。
+源里的 API Base URL 和 API Key 是占位符，无需填写。「获取模型列表」优先显示当前账号可用的模型。未登录时，插件读取公开目录。如果账号查询返回 401 或 403，插件会匿名重试一次。离线时也能列出 M4 与 DeepSeek-Flash。M4 与 DeepSeek-Flash 注册时的上下文窗口为 400000，公开目录另有 1000000 可选；两个 M3 模型仍默认 512000。若 `mmx_minimax_code` 已被其他类型的源占用，插件不会覆盖，会在工作台提示并改为运行时注册。
 
 > [!WARNING]
 > 卸载插件前，请先删除所有 MiniMax Code 类型的提供商源及其模型，否则 AstrBot 重启时会报找不到 `minimax_code` 适配器。
