@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import re
 import time
 import traceback
@@ -20,6 +19,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from logging import DEBUG, ERROR, INFO, WARNING, Handler, LogRecord  # noqa: TID251
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -30,10 +30,10 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 _SELF_FILE = Path(__file__).resolve()
 
 LEVEL_MAP: dict[str, int] = {
-    "DEBUG": logging.DEBUG,
-    "INFO": logging.INFO,
-    "WARNING": logging.WARNING,
-    "ERROR": logging.ERROR,
+    "DEBUG": DEBUG,
+    "INFO": INFO,
+    "WARNING": WARNING,
+    "ERROR": ERROR,
 }
 
 _LEVEL_ALIAS: dict[str, str] = {
@@ -308,29 +308,29 @@ class RuntimeLogSettings:
 
 
 def _normalize_record_level(levelno: int) -> str:
-    if levelno >= logging.ERROR:
+    if levelno >= ERROR:
         return "error"
-    if levelno >= logging.WARNING:
+    if levelno >= WARNING:
         return "warn"
-    if levelno >= logging.INFO:
+    if levelno >= INFO:
         return "info"
     return "debug"
 
 
-class PluginRecordCapture(logging.Handler):
+class PluginRecordCapture(Handler):
     """挂载到 `astrbot.api.logger` 的插件作用域捕获器。"""
 
     def __init__(
         self,
         *,
         plugin_root: Path,
-        on_record: Callable[[logging.LogRecord], None],
+        on_record: Callable[[LogRecord], None],
     ) -> None:
-        super().__init__(level=logging.DEBUG)
+        super().__init__(level=DEBUG)
         self._root = plugin_root.resolve()
         self._on_record = on_record
 
-    def _belongs_to_plugin(self, record: logging.LogRecord) -> bool:
+    def _belongs_to_plugin(self, record: LogRecord) -> bool:
         pathname = getattr(record, "pathname", "") or ""
         if pathname:
             try:
@@ -344,7 +344,7 @@ class PluginRecordCapture(logging.Handler):
         message = str(getattr(record, "msg", "") or "")
         return message.startswith(("[mmx]", "[mmx-web]"))
 
-    def emit(self, record: logging.LogRecord) -> None:
+    def emit(self, record: LogRecord) -> None:
         try:
             if not self._belongs_to_plugin(record):
                 return
@@ -370,7 +370,7 @@ class RuntimeLogHub:
         self._attached = False
         self._saved_level: int | None = None
         self._saved_effective: int | None = None
-        self._saved_handler_levels: dict[logging.Handler, int] = {}
+        self._saved_handler_levels: dict[Handler, int] = {}
 
     @property
     def settings(self) -> RuntimeLogSettings:
@@ -399,7 +399,7 @@ class RuntimeLogHub:
         """在不改变宿主既有输出的前提下，按需放开捕获等级（如运行时切到 DEBUG）。"""
         if not self._attached:
             return
-        target = LEVEL_MAP.get(self._settings.plugin_level, logging.INFO)
+        target = LEVEL_MAP.get(self._settings.plugin_level, INFO)
         if not self._settings.plugin_enabled:
             self._restore_level_boost()
             return
@@ -449,10 +449,10 @@ class RuntimeLogHub:
                 pass
         return entry
 
-    def _handle_plugin_record(self, record: logging.LogRecord) -> None:
+    def _handle_plugin_record(self, record: LogRecord) -> None:
         if not self._settings.plugin_enabled:
             return
-        threshold = LEVEL_MAP.get(self._settings.plugin_level, logging.INFO)
+        threshold = LEVEL_MAP.get(self._settings.plugin_level, INFO)
         if record.levelno < threshold:
             return
         message = record.getMessage()
@@ -476,7 +476,7 @@ class RuntimeLogHub:
             }
         )
 
-    def _relative_location(self, record: logging.LogRecord) -> str:
+    def _relative_location(self, record: LogRecord) -> str:
         pathname = getattr(record, "pathname", "") or ""
         lineno = getattr(record, "lineno", 0) or 0
         if not pathname:
@@ -487,7 +487,7 @@ class RuntimeLogHub:
             rel = Path(pathname).name
         return f"{rel}:{lineno}" if lineno else rel
 
-    def _classify_source(self, record: logging.LogRecord, message: str) -> str:
+    def _classify_source(self, record: LogRecord, message: str) -> str:
         if message.startswith("[mmx-web]"):
             return "web_api"
         pathname = str(getattr(record, "pathname", "") or "").replace("\\", "/")

@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 import unittest
-
+from logging import DEBUG, Handler, LogRecord  # noqa: TID251
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -30,12 +29,12 @@ KEY_1 = "sk-cp-fake-key-1"
 KEY_2 = "sk-cp-fake-key-2"
 
 
-class RecordingHandler(logging.Handler):
+class RecordingHandler(Handler):
     def __init__(self) -> None:
-        super().__init__(logging.DEBUG)
+        super().__init__(DEBUG)
         self.messages: list[str] = []
 
-    def emit(self, record: logging.LogRecord) -> None:
+    def emit(self, record: LogRecord) -> None:
         self.messages.append(record.getMessage())
 
 
@@ -58,8 +57,9 @@ class LoginKeyTestCase(HostCase):
     config: dict = {}
 
     async def asyncSetUp(self):
+        from astrbot.api import logger
+
         self.log = RecordingHandler()
-        logger = logging.getLogger("astrbot")
         logger.addHandler(self.log)
         self.addCleanup(logger.removeHandler, self.log)
         self.addCleanup(self.assert_keys_redacted)
