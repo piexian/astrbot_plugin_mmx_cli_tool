@@ -12,7 +12,13 @@ from .transcription_tools import SpeechTranscribeTool
 from .image_search_tools import SearchImagesTool
 from .image_reverse_tools import ImageReverseSearchTool
 from .music_tools import GenerateMusicTool, GenerateSoundEffectTool
-from .website_tools import WebsiteReadTool, WebsiteDomainTool, WebsiteRenameTool
+from .website_tools import (
+    WebsiteDomainTool,
+    WebsiteLifecycleTool,
+    WebsiteReadTool,
+    WebsiteRenameTool,
+    WebsiteTrafficTool,
+)
 
 __all__ = [
     "GenerateImageTool",
@@ -36,4 +42,6 @@ __all__ = [
     "WebsiteReadTool",
     "WebsiteDomainTool",
     "WebsiteRenameTool",
+    "WebsiteTrafficTool",
+    "WebsiteLifecycleTool",
 ]

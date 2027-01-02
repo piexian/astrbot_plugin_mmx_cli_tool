@@ -15,11 +15,12 @@ from astrbot.core.astr_agent_context import AstrAgentContext
 from ..mmx.websites import (
     WebsiteAPI,
     availability_label,
-    normalize_domains,
     normalize_state,
+    normalize_traffic,
+    normalize_website,
 )
 from .result import tool_result
-from .schema import integer_param, object_parameters, string_param
+from .schema import boolean_param, integer_param, object_parameters, string_param
 
 _SUBDOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -49,19 +50,15 @@ def _unknown_warnings(kwargs: dict[str, Any], allowed: set[str]) -> list[str]:
     return [f"已忽略不支持的参数 {name}" for name in sorted(set(kwargs) - allowed)]
 
 
-def _domain_rows(value: Any) -> list[dict[str, Any]]:
-    return normalize_domains(value)
-
-
 def _business_error(response: dict[str, Any], operation: str) -> str | None:
     code = response.get("code")
     if type(code) is not int or code == 0:
         return None
-    messages = {
-        17: "当前托管网站不支持解绑域名。",
-        20: "托管网站已达到域名数量上限。",
-    }
-    return messages.get(code, f"{operation}失败，服务返回业务错误码 {code}。")
+    if code == 17 and "解绑" in operation:
+        return "当前托管网站不支持解绑域名。"
+    if code == 20 and "域名" in operation:
+        return "托管网站已达到域名数量上限。"
+    return f"{operation}失败，服务返回业务错误码 {code}。"
 
 
 @dataclass
@@ -82,6 +79,8 @@ class WebsiteReadTool(FunctionTool):
                         "列表排序字段，只支持 updated_at 或 deployed_at。"
                     ),
                     "sortOrder": string_param("排序方向，只支持 asc 或 desc。"),
+                    "keyword": string_param("按网站名称或地址筛选。"),
+                    "favoriteOnly": boolean_param("只返回收藏网站。"),
                 }
             ),
         )
@@ -93,7 +92,16 @@ class WebsiteReadTool(FunctionTool):
         if error := _admin_error(context):
             return _error(error)
         warnings = _unknown_warnings(
-            kwargs, {"nodeId", "offset", "limit", "sortBy", "sortOrder"}
+            kwargs,
+            {
+                "nodeId",
+                "offset",
+                "limit",
+                "sortBy",
+                "sortOrder",
+                "keyword",
+                "favoriteOnly",
+            },
         )
         node_id = ""
         if "nodeId" in kwargs:
@@ -105,7 +113,14 @@ class WebsiteReadTool(FunctionTool):
         if node_id:
             ignored = {
                 name
-                for name in ("offset", "limit", "sortBy", "sortOrder")
+                for name in (
+                    "offset",
+                    "limit",
+                    "sortBy",
+                    "sortOrder",
+                    "keyword",
+                    "favoriteOnly",
+                )
                 if name in kwargs
             }
             warnings.extend(
@@ -142,27 +157,31 @@ class WebsiteReadTool(FunctionTool):
                 if sort_order not in ("asc", "desc"):
                     warnings.append("已忽略无效的 sortOrder，使用 desc")
                     sort_order = "desc"
+                keyword = kwargs.get("keyword", "")
+                if not isinstance(keyword, str):
+                    warnings.append("已忽略无效的 keyword")
+                    keyword = ""
+                else:
+                    keyword = keyword.strip()
+                favorite_only = kwargs.get("favoriteOnly", False)
+                if not isinstance(favorite_only, bool):
+                    warnings.append("已忽略无效的 favoriteOnly，使用 false")
+                    favorite_only = False
                 response = await self._api.list(
-                    offset=offset, limit=limit, sort_by=sort_by, sort_order=sort_order
+                    offset=offset,
+                    limit=limit,
+                    sort_by=sort_by,
+                    sort_order=sort_order,
+                    keyword=keyword,
+                    favorite_only=favorite_only,
                 )
                 if error := _business_error(response, "托管网站列表查询"):
                     return _error(error)
-                websites = []
-                for raw in response.get("websites", []):
-                    if not isinstance(raw, dict):
-                        continue
-                    websites.append(
-                        {
-                            "node_id": raw.get("node_id"),
-                            "display_name": raw.get("display_name"),
-                            "display_url": raw.get("display_url"),
-                            "deployment_status": raw.get("deployment_status"),
-                            "pv_7d": raw.get("pv_7d"),
-                            "uv_7d": raw.get("uv_7d"),
-                            "updated_at": raw.get("updated_at"),
-                            "domains": _domain_rows(raw.get("domains")),
-                        }
-                    )
+                websites = [
+                    normalize_website(raw)
+                    for raw in response.get("websites", [])
+                    if isinstance(raw, dict)
+                ]
                 data = {
                     "websites": websites,
                     "total": response.get("total", len(websites)),
@@ -191,6 +210,8 @@ def _validate_domain_arguments(
         raw_node_id = kwargs["nodeId"]
         if isinstance(raw_node_id, str):
             node_id = raw_node_id.strip() or None
+            if not node_id:
+                warnings.append("已忽略无效的 nodeId")
         elif action == "check":
             warnings.append("已忽略无效的 nodeId")
         else:
@@ -313,3 +334,113 @@ class WebsiteRenameTool(FunctionTool):
         except Exception as exc:
             logger.error(f"[mmx] 托管网站改名失败: {exc}")
             return _error(f"托管网站改名失败: {exc}")
+
+
+@dataclass
+class WebsiteTrafficTool(FunctionTool):
+    def __init__(self, api: WebsiteAPI):
+        super().__init__(
+            name="mmx_website_traffic",
+            description=(
+                "查询托管网站的访问流量和热门路径。days 只支持 7 或 30，"
+                "granularity 只支持 hour 或 day。仅管理员可用，需要先登录 MiniMax Code。"
+            ),
+            parameters=object_parameters(
+                {
+                    "nodeId": string_param("网站 node_id。"),
+                    "days": integer_param("统计天数，只支持 7 或 30，默认 7。"),
+                    "granularity": string_param("统计粒度，只支持 hour 或 day。"),
+                },
+                required=["nodeId"],
+            ),
+        )
+        self._api = api
+
+    async def call(
+        self, context: ContextWrapper[AstrAgentContext], **kwargs: Any
+    ) -> ToolExecResult:
+        if error := _admin_error(context):
+            return _error(error)
+        raw_node_id = kwargs.get("nodeId")
+        if not isinstance(raw_node_id, str) or not raw_node_id.strip():
+            return _error("nodeId 必须是非空字符串。")
+        node_id = raw_node_id.strip()
+        warnings = _unknown_warnings(kwargs, {"nodeId", "days", "granularity"})
+        days = kwargs.get("days", 7)
+        if isinstance(days, bool) or not isinstance(days, int) or days not in (7, 30):
+            warnings.append("已忽略无效的 days，使用 7")
+            days = 7
+        granularity = kwargs.get("granularity")
+        if granularity is not None and granularity not in ("hour", "day"):
+            warnings.append("已忽略无效的 granularity")
+            granularity = None
+        try:
+            response = await self._api.traffic(
+                node_id, days=days, granularity=granularity
+            )
+            if error := _business_error(response, "托管网站流量查询"):
+                return _error(error)
+            return _success(
+                {
+                    "node_id": node_id,
+                    "days": days,
+                    "granularity": granularity,
+                    "traffic": normalize_traffic(response),
+                },
+                warnings,
+            )
+        except Exception as exc:
+            logger.error(f"[mmx] 托管网站流量查询失败: {exc}")
+            return _error(f"托管网站流量查询失败: {exc}")
+
+
+@dataclass
+class WebsiteLifecycleTool(FunctionTool):
+    def __init__(self, api: WebsiteAPI):
+        super().__init__(
+            name="mmx_website_lifecycle",
+            description=(
+                "取消发布或重新发布已有的托管网站。action 支持 unpublish、republish 和 publish，"
+                "其中 publish 使用重新发布接口。仅管理员可用，需要先登录 MiniMax Code。"
+            ),
+            parameters=object_parameters(
+                {
+                    "action": string_param("操作：unpublish、republish 或 publish。"),
+                    "nodeId": string_param("网站 node_id。"),
+                },
+                required=["action", "nodeId"],
+            ),
+        )
+        self._api = api
+
+    async def call(
+        self, context: ContextWrapper[AstrAgentContext], **kwargs: Any
+    ) -> ToolExecResult:
+        if error := _admin_error(context):
+            return _error(error)
+        raw_action = kwargs.get("action")
+        raw_node_id = kwargs.get("nodeId")
+        action = raw_action.strip().lower() if isinstance(raw_action, str) else ""
+        if action not in {"unpublish", "republish", "publish"}:
+            return _error("action 必须是 unpublish、republish 或 publish。")
+        if not isinstance(raw_node_id, str) or not raw_node_id.strip():
+            return _error("nodeId 必须是非空字符串。")
+        node_id = raw_node_id.strip()
+        warnings = _unknown_warnings(kwargs, {"action", "nodeId"})
+        try:
+            response = await (
+                self._api.unpublish(node_id)
+                if action == "unpublish"
+                else self._api.republish(node_id)
+            )
+            if error := _business_error(response, "托管网站发布状态操作"):
+                return _error(error)
+            data: dict[str, Any] = {"action": action, "node_id": node_id}
+            if isinstance(response.get("state"), dict):
+                data["state"] = normalize_state(response["state"])
+            if action == "publish":
+                warnings.append("publish 已使用现有网站的 republish 接口")
+            return _success(data, warnings)
+        except Exception as exc:
+            logger.error(f"[mmx] 托管网站发布状态操作失败: {exc}")
+            return _error(f"托管网站发布状态操作失败: {exc}")

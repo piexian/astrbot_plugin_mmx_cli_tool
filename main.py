@@ -115,6 +115,8 @@ from .tools import (
     WebsiteReadTool,
     WebsiteDomainTool,
     WebsiteRenameTool,
+    WebsiteTrafficTool,
+    WebsiteLifecycleTool,
 )
 from .tools.image_reverse_tools import format_reverse_results
 from .tools.image_search_tools import search_and_download
@@ -438,6 +440,8 @@ class Main(star.Star):
             WebsiteReadTool(self._websites),
             WebsiteDomainTool(self._websites),
             WebsiteRenameTool(self._websites),
+            WebsiteTrafficTool(self._websites),
+            WebsiteLifecycleTool(self._websites),
         ]
         context.add_llm_tools(*self._tools)
         self._background_tools = {t.name: t for t in self._tools if t.is_background_task}

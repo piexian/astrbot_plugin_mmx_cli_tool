@@ -41,7 +41,7 @@
 
 ## 功能一览
 
-AI 在对话中可以自动调用下面 21 个工具。
+AI 在对话中可以自动调用下面 23 个工具。
 
 | 工具 | 作用 | 使用条件 |
 |------|------|------|
@@ -56,6 +56,8 @@ AI 在对话中可以自动调用下面 21 个工具。
 | `mmx_website_read` | 列出托管网站，查看单个网站的主域名、副域名和域名数量上限 | 仅管理员，需登录 |
 | `mmx_website_domain` | 检查子域名是否可用，绑定新域名、切换主域名或解绑副域名 | 仅管理员，需登录 |
 | `mmx_website_rename` | 修改网站显示名称，保留原有访问链接 | 仅管理员，需登录 |
+| `mmx_website_traffic` | 查询网站访问量、访客数和热门路径 | 仅管理员，需登录 |
+| `mmx_website_lifecycle` | 取消发布或重新发布已有网站 | 仅管理员，需登录 |
 | `mmx_speech_synthesize` | 文字转语音，可调音色、语速、音量、音高 | 所有人 |
 | `mmx_speech_voices` | 查看可用的音色 | 所有人 |
 | `mmx_speech_transcribe` | 语音转文字，可区分说话人、带时间戳，也能生成 SRT/WebVTT 字幕 | 所有人 |
@@ -78,6 +80,8 @@ AI 在对话中可以自动调用下面 21 个工具。
 - `mmx_website_read` 默认按更新时间从新到旧列出网站。把列表返回的 `node_id` 作为 `nodeId` 传入，就能查看该网站的 `domains` 和域名数量上限 `domain_limit`。`is_primary` 为 `true` 的条目是主域名。
 - `mmx_website_domain` 需要 `action` 和 `subdomain`。`subdomain` 只填 `my-site` 这样的子域名标签。`check` 可以省略 `nodeId`，查询账号是否支持自定义域名以及名称是否可用。`set` 和 `unbind` 都需要 `nodeId`。`set` 会把新绑定的域名或已有副域名设为主域名。`unbind` 只能解绑副域名。要移除原主域名，请先切换到另一个域名，每个网站至少保留一个域名。
 - `mmx_website_rename` 需要 `nodeId` 和新的显示名称 `displayName`。
+- `mmx_website_traffic` 需要 `nodeId`，可以用 `days` 选择 7 天或 30 天，用 `granularity` 选择 `hour` 或 `day`。
+- `mmx_website_lifecycle` 需要 `nodeId` 和 `action`。`unpublish` 会取消发布，`republish` 会重新发布，`publish` 是兼容写法，会调用重新发布接口。
 
 如果可选参数无效或多传了参数，工具会忽略这些参数，并在返回结果的 `warnings` 中说明原因。必填参数缺失或无效时，工具会直接报错。
 

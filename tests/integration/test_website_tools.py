@@ -46,15 +46,30 @@ class WebsiteToolTests(HostCase):
         result = await self.tools[f"mmx_website_{tool}"].call(self.context, **kwargs)
         return json.loads(result)
 
-    def assert_request(self, path, body, *, region="cn", token="access"):
+    def assert_request(
+        self,
+        path,
+        body=None,
+        *,
+        method="POST",
+        query=None,
+        region="cn",
+        token="access",
+    ):
         request = self.requests[-1]
-        self.assertEqual(request.method, "POST")
+        self.assertEqual(request.method, method)
+        expected_url = f"https://code.minimax.{region}{path}"
+        if query:
+            expected_url += "?" + query
         self.assertEqual(
             str(request.url),
-            f"https://code.minimax.{region}/mavis/api/v1/drive/websites/{path}",
+            expected_url,
         )
         self.assertEqual(request.headers["Authorization"], f"Bearer {token}")
-        self.assertEqual(json.loads(request.content), body)
+        if body is None:
+            self.assertEqual(request.content, b"")
+        else:
+            self.assertEqual(json.loads(request.content), body)
 
     async def test_admin_and_oauth_are_both_required_even_with_a_static_key(self):
         for role in ("member", "admin"):
@@ -81,9 +96,11 @@ class WebsiteToolTests(HostCase):
             nodeId=[], extra="unused",
         )
         self.assertTrue(result["ok"])
-        self.assert_request("list", {
-            "offset": 2, "limit": 100, "sort_by": "deployed_at", "sort_order": "desc",
-        })
+        self.assert_request(
+            "/minimax-cloud/api/v1/drive/websites",
+            method="GET",
+            query="offset=2&limit=100&sort_by=deployed_at&sort_order=desc",
+        )
         for key in ("limit", "sortOrder", "nodeId", "extra"):
             self.assertIn(key, " ".join(result["warnings"]))
         data = result["data"]
@@ -100,29 +117,68 @@ class WebsiteToolTests(HostCase):
         result = await self.call("read", offset=-1, limit=10, sortOrder="asc")
         self.assertEqual(result["data"]["websites"], [])
         self.assertIn("offset", " ".join(result["warnings"]))
-        self.assert_request("list", {
-            "offset": 0, "limit": 10, "sort_by": "updated_at", "sort_order": "asc",
-        })
+        self.assert_request(
+            "/minimax-cloud/api/v1/drive/websites",
+            method="GET",
+            query="offset=0&limit=10&sort_by=updated_at&sort_order=asc",
+        )
         result = await self.call("read", nodeId="site-1", limit=10)
-        self.assert_request("state/get", {"node_id": "site-1"})
+        self.assert_request(
+            "/minimax-cloud/api/v1/drive/file/site-1/website-settings",
+            method="GET",
+        )
         self.assertIn("limit", " ".join(result["warnings"]))
         self.assertEqual(result["data"]["state"]["domain_limit"], 3)
+
+    async def test_invalid_domain_rows_do_not_hide_the_primary_domain(self):
+        self.responses.append(
+            httpx.Response(
+                200,
+                json={
+                    "state": {
+                        **SITE,
+                        "domains": [
+                            {"domain": "", "url": ""},
+                            {"domain": "valid.site.example", "url": "https://valid.site.example"},
+                        ],
+                    }
+                },
+            )
+        )
+        result = await self.call("read", nodeId="site-1")
+        self.assertTrue(result["ok"])
+        self.assertEqual(
+            result["data"]["state"]["domains"][0]["is_primary"], True
+        )
 
     async def test_check_alias_with_and_without_site_and_plan(self):
         self.responses.extend([
             httpx.Response(200, json={"code": 0, "availability": 0}),
             httpx.Response(200, json={"code": 0, "availability": 1}),
             httpx.Response(200, json={"code": 9}),
+            httpx.Response(200, json={"code": 9}),
         ])
         result = await self.call("domain", action="check", subdomain=" My-Site ", nodeId=42)
-        self.assert_request("alias/check", {"node_id": "", "alias": "my-site"})
+        self.assert_request(
+            "/minimax-cloud/api/v1/drive/file//website-settings/alias/check",
+            {"alias": "my-site"},
+        )
         self.assertIn("nodeId", " ".join(result["warnings"]))
         self.assertEqual(result["data"]["availability"], "AVAILABLE")
         result = await self.call("domain", action="check", subdomain="new", nodeId="site-1")
-        self.assert_request("alias/check", {"node_id": "site-1", "alias": "new"})
+        self.assert_request(
+            "/minimax-cloud/api/v1/drive/file/site-1/website-settings/alias/check",
+            {"alias": "new"},
+        )
         self.assertEqual(result["data"]["availability"], "BOUND_TO_CURRENT_SITE")
         result = await self.call("domain", action="check", subdomain="new")
         self.assertFalse(result["data"]["custom_domain_supported"])
+        result = await self.call("domain", action="check", subdomain="new", nodeId=" ")
+        self.assertIn("nodeId", " ".join(result["warnings"]))
+        self.assert_request(
+            "/minimax-cloud/api/v1/drive/file//website-settings/alias/check",
+            {"alias": "new"},
+        )
 
     async def test_set_unbind_and_rename_send_only_their_own_fields(self):
         self.plugin._token_store.save(
@@ -132,12 +188,24 @@ class WebsiteToolTests(HostCase):
             self.responses.append(httpx.Response(200, json={"state": SITE}))
             result = await self.call("domain", action=action, nodeId="site-1", subdomain=label)
             self.assertTrue(result["ok"])
-            self.assert_request(f"alias/{action}", {"node_id": "site-1", "alias": label}, region="io")
+            self.assert_request(
+                "/minimax-cloud/api/v1/drive/file/site-1/website-settings/alias"
+                if action == "set"
+                else "/minimax-cloud/api/v1/drive/file/site-1/website-settings/alias/unbind",
+                {"alias": label},
+                method="PUT" if action == "set" else "POST",
+                region="io",
+            )
         self.responses.append(httpx.Response(200, json={"state": SITE}))
         result = await self.call("rename", nodeId="site-1", displayName=" 示例站点 ", extra=True)
         self.assertTrue(result["ok"])
         self.assertIn("extra", " ".join(result["warnings"]))
-        self.assert_request("name/update", {"node_id": "site-1", "display_name": "示例站点"}, region="io")
+        self.assert_request(
+            "/minimax-cloud/api/v1/drive/file/site-1/website-settings/name",
+            {"display_name": "示例站点"},
+            method="PUT",
+            region="io",
+        )
 
     async def test_invalid_required_arguments_never_reach_gateway(self):
         for name, args in (
@@ -175,4 +243,41 @@ class WebsiteToolTests(HostCase):
         first, second = self.requests
         self.assertEqual(first.headers["Authorization"], "Bearer access")
         self.assertEqual(first.content, second.content)
-        self.assert_request("state/get", {"node_id": "site-1"}, token="renewed")
+        self.assert_request(
+            "/minimax-cloud/api/v1/drive/file/site-1/website-settings",
+            method="GET",
+            token="renewed",
+        )
+
+    async def test_traffic_and_lifecycle_use_desktop_endpoints(self):
+        self.responses.extend([
+            httpx.Response(200, json={
+                "total_pv": 10,
+                "total_uv": 4,
+                "pv_points": [],
+                "uv_points": [],
+                "top_paths": [],
+            }),
+            httpx.Response(200, json={}),
+            httpx.Response(200, json={}),
+        ])
+        result = await self.call("traffic", nodeId="site-1", days=30, granularity="day")
+        self.assertTrue(result["ok"])
+        self.assert_request(
+            "/minimax-cloud/api/v1/drive/file/site-1/traffic",
+            method="GET",
+            query="days=30&granularity=day",
+        )
+        result = await self.call("lifecycle", action="publish", nodeId="site-1")
+        self.assertTrue(result["ok"])
+        self.assertIn("republish", " ".join(result["warnings"]))
+        self.assert_request(
+            "/minimax-cloud/api/v1/drive/file/site-1/republish",
+            method="POST",
+        )
+        result = await self.call("lifecycle", action="unpublish", nodeId="site-1")
+        self.assertTrue(result["ok"])
+        self.assert_request(
+            "/minimax-cloud/api/v1/drive/file/site-1/unpublish",
+            method="POST",
+        )

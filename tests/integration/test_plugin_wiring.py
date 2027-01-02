@@ -65,6 +65,7 @@ class PluginWiringTests(HostCase):
             "mmx_check_quota", "mmx_web_search", "mmx_describe_image",
             "mmx_file_list", "mmx_file_upload", "mmx_file_delete",
             "mmx_website_read", "mmx_website_domain", "mmx_website_rename",
+            "mmx_website_traffic", "mmx_website_lifecycle",
         }
         self.assertCountEqual(names, [tool.name for tool in self.registered])
         for tool in self.registered:
