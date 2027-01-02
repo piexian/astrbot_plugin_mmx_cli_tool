@@ -28,8 +28,10 @@ def _looks_like_remote_ref(value: Any) -> bool:
 
 
 def _looks_like_qq_host(host: str) -> bool:
-    normalized = host.lower()
-    return "qq.com" in normalized or "qpic.cn" in normalized
+    normalized = host.lower().rstrip(".")
+    return normalized in {"qq.com", "qpic.cn"} or normalized.endswith(
+        (".qq.com", ".qpic.cn")
+    )
 
 
 def _existing_local_path(value: Any) -> str | None:
@@ -257,7 +259,7 @@ async def _resolve_onebot_image_ref(event: Any, refs: list[str]) -> str | None:
 
             if _looks_like_remote_ref(candidate):
                 parsed = urlparse(candidate)
-                if _looks_like_qq_host(parsed.netloc or ""):
+                if _looks_like_qq_host(parsed.hostname or ""):
                     downloaded = await _download_remote_image_to_local(candidate)
                     if downloaded:
                         return downloaded
